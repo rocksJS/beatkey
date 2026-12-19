@@ -1,0 +1,10 @@
+{
+  "name": "beatkey",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "BeatKey — Chrome extension that detects the musical key of the audio playing in a tab.",
+  "scripts": {
+    "test": "node --test tests/key-detector.test.mjs"
+  }
+}

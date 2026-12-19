@@ -1,0 +1,881 @@
+/*
+ * BeatKey service worker.
+ *
+ * Owns the capture session state, starts tab capture through the offscreen
+ * document, watches the page (ads, pause, navigation), caches the last result
+ * per video and relays analysis snapshots to the open popup via a long-lived
+ * port. All lifecycle operations are serialised through `enqueue()` so rapid
+ * open/close/retry clicks cannot leave a dangling capture behind.
+ */
+
+const OFFSCREEN_PATH = 'offscreen.html';
+const CACHE_PREFIX = 'beatkey.cache.';
+const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const POPUP_GRACE_MS = 250;
+const POLL_MS = 700;
+
+/** @type {Map<chrome.runtime.Port, {tabId: number|null}>} */
+const portInfos = new Map();
+
+let current = null;
+let sessionCounter = 0;
+let popupCloseTimer = null;
+let pollTimer = null;
+let polling = false;
+let pollGeneration = 0;
+let lastBroadcastJson = '';
+let opChain = null;
+
+// ---------------------------------------------------------------------------
+// Small Chrome API helpers
+// ---------------------------------------------------------------------------
+
+function hasOffscreen() {
+  return chrome.runtime
+    .getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [chrome.runtime.getURL(OFFSCREEN_PATH)],
+    })
+    .then((contexts) => contexts.length > 0)
+    .catch(() => false);
+}
+
+async function ensureOffscreen() {
+  if (await hasOffscreen()) return;
+  try {
+    await chrome.offscreen.createDocument({
+      url: OFFSCREEN_PATH,
+      reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
+      justification: 'BeatKey captures the audio of the active tab and analyses its musical key locally.',
+    });
+  } catch (error) {
+    // Another queued call may have created it in the meantime.
+    if (!(await hasOffscreen())) throw error;
+  }
+}
+
+function sendToOffscreen(message) {
+  return chrome.runtime.sendMessage({ target: 'offscreen', ...message });
+}
+
+async function stopOffscreen() {
+  if (!(await hasOffscreen())) return;
+  try {
+    await sendToOffscreen({ type: 'stop' });
+  } catch {
+    // The offscreen document may already be shutting down.
+  }
+  try {
+    await chrome.offscreen.closeDocument();
+  } catch {
+    // Already closed.
+  }
+}
+
+function getMediaStreamId(tabId) {
+  return new Promise((resolve, reject) => {
+    chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (streamId) => {
+      const error = chrome.runtime.lastError;
+      if (error) reject(new Error(error.message));
+      else resolve(streamId);
+    });
+  });
+}
+
+/**
+ * Serialises all session lifecycle work. Analysis updates from the offscreen
+ * document are handled separately and never enter this queue.
+ */
+function enqueue(task) {
+  const run = () => Promise.resolve().then(task).catch((error) => {
+    console.error('[BeatKey] background task failed:', error);
+  });
+  opChain = opChain ? opChain.then(run, run) : run();
+  return opChain;
+}
+
+// ---------------------------------------------------------------------------
+// URL / page helpers
+// ---------------------------------------------------------------------------
+
+function isCapturableUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const url = new URL(rawUrl);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/** Stable cache key: YouTube videos are shared across reloads/tabs. */
+function cacheKeyFor(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    const host = url.hostname.replace(/^(www|m|music)\./, '').toLowerCase();
+    if (host === 'youtube.com' && url.pathname === '/watch') {
+      const videoId = url.searchParams.get('v');
+      if (videoId) return `yt:${videoId}`;
+    }
+    if (host === 'youtu.be') {
+      const videoId = url.pathname.split('/').filter(Boolean)[0];
+      if (videoId) return `yt:${videoId}`;
+    }
+    if (host === 'youtube.com' && /^\/(shorts|live)\//.test(url.pathname)) {
+      const videoId = url.pathname.split('/').filter(Boolean)[1];
+      if (videoId) return `yt:${videoId}`;
+    }
+    return `url:${url.origin}${url.pathname}`;
+  } catch {
+    return `raw:${rawUrl}`;
+  }
+}
+
+/**
+ * YouTube occasionally sets document.title to the raw URL for a moment during
+ * SPA transitions ("youtube.com/watch?v=…"). Never show that as a video title.
+ */
+function looksLikeUrlTitle(title) {
+  const t = String(title || '').trim();
+  if (!t) return true;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) return true;
+  if (/^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/|$)/i.test(t)) return true;
+  if (/^[a-z0-9-]+\.(com|ru|org|net|io|be|tv|me|music)\//i.test(t)) return true;
+  return false;
+}
+
+function pageFromTab(tab) {
+  let host = '';
+  let url = tab.url || '';
+  try {
+    const parsed = new URL(url);
+    host = parsed.hostname.replace(/^www\./, '');
+    if (host === 'music.youtube.com') host = 'YouTube Music';
+    else if (host === 'youtube.com' || host === 'm.youtube.com') host = 'YouTube';
+  } catch {
+    host = '';
+  }
+  const rawTitle = String(tab.title || '').trim();
+  const title = rawTitle && !looksLikeUrlTitle(rawTitle) ? rawTitle : '';
+  return {
+    title: title || 'Без названия',
+    url,
+    host,
+    favIconUrl: tab.favIconUrl || '',
+  };
+}
+
+/** Merges freshly polled tab metadata without letting a transient empty title win. */
+function mergePageMeta(currentPage, freshPage) {
+  const hasRealTitle = freshPage.title && freshPage.title !== 'Без названия';
+  return {
+    ...currentPage,
+    ...freshPage,
+    title: hasRealTitle ? freshPage.title : currentPage.title,
+    favIconUrl: freshPage.favIconUrl || currentPage.favIconUrl,
+  };
+}
+
+/**
+ * Runs inside the inspected page (via chrome.scripting.executeScript).
+ * Must be completely self-contained.
+ */
+function readPageMedia() {
+  const players = Array.from(document.querySelectorAll('.html5-video-player'));
+  const isAd = players.some(
+    (player) => player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting'),
+  );
+
+  // On YouTube prefer the main player's own <video>; this avoids mistaking a
+  // muted hover-preview for the real playback state.
+  const allElements = Array.from(document.querySelectorAll('video, audio'));
+  const playerVideos = players.flatMap((player) => Array.from(player.querySelectorAll('video')));
+  const elements = playerVideos.length > 0 ? playerVideos : allElements;
+  const active =
+    elements.find((el) => !el.paused && !el.ended && el.readyState >= 2) ||
+    elements.find((el) => !el.paused && !el.ended) ||
+    elements[0] ||
+    allElements[0] ||
+    null;
+
+  const host = location.hostname;
+  const info = {
+    isYouTube: host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be',
+    isAd,
+    hasMedia: Boolean(active),
+    playing: false,
+    paused: null,
+    muted: false,
+  };
+
+  if (active) {
+    info.playing = !active.paused && !active.ended;
+    info.paused = active.paused;
+    info.muted = Boolean(active.muted || active.volume === 0);
+  }
+  return info;
+}
+
+async function readMediaState(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      func: readPageMedia,
+    });
+    return results?.[0]?.result || null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Result cache (chrome.storage.session — survives service-worker restarts,
+// cleared when the browser closes)
+// ---------------------------------------------------------------------------
+
+async function readCache(urlKey) {
+  if (!urlKey) return null;
+  const storageKey = CACHE_PREFIX + urlKey;
+  try {
+    const stored = await chrome.storage.session.get(storageKey);
+    const entry = stored?.[storageKey];
+    if (!entry) return null;
+    if (!entry.savedAt || Date.now() - entry.savedAt > CACHE_TTL_MS) {
+      chrome.storage.session.remove(storageKey).catch(() => {});
+      return null;
+    }
+    return entry.result || null;
+  } catch {
+    return null;
+  }
+}
+
+async function persistCurrent(force = false) {
+  const cur = current;
+  if (!cur || !cur.key || cur.phase === 'blocked' || cur.phase === 'error') return;
+  const signature = `${cur.key.tonic}:${cur.key.mode}`;
+  const now = Date.now();
+  if (!force && signature === cur.lastPersistSignature && now - cur.lastPersistAt < 2500) return;
+  cur.lastPersistSignature = signature;
+  cur.lastPersistAt = now;
+
+  const result = {
+    key: cur.key,
+    candidates: cur.candidates,
+    chroma: cur.chroma,
+    tuning: cur.tuning,
+    analyzedSeconds: cur.analyzedSeconds,
+    usableFrames: cur.usableFrames,
+  };
+  try {
+    await chrome.storage.session.set({
+      [CACHE_PREFIX + cur.urlKey]: { savedAt: now, result },
+    });
+  } catch {
+    // Cache is an optimisation; failing to write it must never break analysis.
+  }
+}
+
+async function removeCache(urlKey) {
+  if (!urlKey) return;
+  try {
+    await chrome.storage.session.remove(CACHE_PREFIX + urlKey);
+  } catch {
+    // ignore
+  }
+}
+
+// ---------------------------------------------------------------------------
+// State -> popup
+// ---------------------------------------------------------------------------
+
+function publicState() {
+  if (!current) return { phase: 'idle' };
+  const cur = current;
+  return {
+    phase: cur.phase,
+    stale: cur.stale,
+    tabId: cur.tabId,
+    page: cur.page,
+    media: cur.media,
+    tabMuted: cur.tabMuted,
+    key: cur.key,
+    candidates: cur.candidates,
+    chroma: cur.chroma,
+    tuning: cur.tuning,
+    analyzedSeconds: cur.analyzedSeconds,
+    usableFrames: cur.usableFrames,
+    hasSignal: cur.hasSignal,
+    error: cur.error,
+    startedAt: cur.startedAt,
+    updatedAt: Date.now(),
+  };
+}
+
+function broadcast(force = false) {
+  const state = publicState();
+  const serialised = JSON.stringify(state);
+  if (!force && serialised === lastBroadcastJson) return;
+  lastBroadcastJson = serialised;
+
+  for (const [port, info] of portInfos) {
+    try {
+      if (current && info.tabId === current.tabId) {
+        port.postMessage({ type: 'state', state });
+      } else {
+        port.postMessage({ type: 'inactive' });
+      }
+    } catch {
+      portInfos.delete(port);
+    }
+  }
+}
+
+function countPortsForTab(tabId) {
+  let count = 0;
+  for (const info of portInfos.values()) {
+    if (info.tabId === tabId) count += 1;
+  }
+  return count;
+}
+
+function attachedPortCount() {
+  return current ? countPortsForTab(current.tabId) : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+function captureErrorMessage(error) {
+  const detail = String(error?.message || error || 'Unknown error');
+  const lower = detail.toLowerCase();
+
+  if (lower.includes('not been invoked') || lower.includes('activetab') || lower.includes('permission')) {
+    return {
+      title: 'Нужно нажать на иконку ещё раз',
+      message: 'Chrome не выдал доступ к этой вкладке. Закройте окно BeatKey и снова нажмите на иконку расширения.',
+      detail,
+    };
+  }
+  if (
+    lower.includes('chrome://') ||
+    lower.includes('chrome-extension://') ||
+    lower.includes('webstore') ||
+    lower.includes('cannot be captured') ||
+    lower.includes('not capturable') ||
+    lower.includes('not supported')
+  ) {
+    return {
+      title: 'На этой странице захват недоступен',
+      message: 'BeatKey работает на YouTube и других обычных сайтах с видео. Откройте вкладку с видео и нажмите на иконку ещё раз.',
+      detail,
+    };
+  }
+  if (lower.includes('no tab with id') || lower.includes('tab was closed') || lower.includes('closed')) {
+    return {
+      title: 'Вкладка закрыта',
+      message: 'Откройте вкладку с видео и нажмите на иконку BeatKey.',
+      detail,
+    };
+  }
+  if (lower.includes('active stream') || lower.includes('already') || lower.includes('another extension')) {
+    return {
+      title: 'Не удалось начать захват звука',
+      message: 'Возможно, звук этой вкладки уже захватывает другое расширение или программа. Остановите её и попробуйте снова.',
+      detail,
+    };
+  }
+  if (lower.includes('permission dismissed') || lower.includes('notallowed') || lower.includes('not allowed')) {
+    return {
+      title: 'Chrome не дал доступ к звуку',
+      message: 'Закройте окно BeatKey и снова нажмите на иконку расширения. Если не поможет — обновите вкладку с видео.',
+      detail,
+    };
+  }
+  return {
+    title: 'Не удалось начать прослушивание',
+    message: 'Попробуйте ещё раз. Если ошибка повторяется — обновите вкладку с видео и нажмите на иконку BeatKey.',
+    detail,
+  };
+}
+
+function failCurrent(gen, title, message, detail = '') {
+  if (!current || current.sessionId !== gen) return;
+  stopPolling();
+  current.phase = 'error';
+  current.alive = false;
+  current.blocked = false;
+  current.stale = false;
+  current.key = null;
+  current.candidates = [];
+  current.chroma = null;
+  current.tuning = null;
+  current.hasSignal = false;
+  current.error = { title, message, detail };
+  broadcast(true);
+}
+
+function makeErrorState(tabId, page, error) {
+  return {
+    sessionId: ++sessionCounter,
+    tabId,
+    urlKey: '',
+    page,
+    media: null,
+    tabMuted: false,
+    phase: 'error',
+    stale: false,
+    blocked: false,
+    alive: false,
+    key: null,
+    candidates: [],
+    chroma: null,
+    tuning: null,
+    analyzedSeconds: 0,
+    usableFrames: 0,
+    hasSignal: false,
+    error,
+    startedAt: Date.now(),
+    lastPersistSignature: '',
+    lastPersistAt: 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Polling: ads, pause, navigation, metadata
+// ---------------------------------------------------------------------------
+
+function stopPolling() {
+  polling = false;
+  pollGeneration += 1;
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function startPolling() {
+  stopPolling();
+  polling = true;
+  const myGeneration = pollGeneration;
+  const tick = () => {
+    if (!polling || myGeneration !== pollGeneration) return;
+    enqueue(async () => {
+      if (!polling || myGeneration !== pollGeneration) return;
+      await pollOnce();
+      // startFlow() may have restarted polling while pollOnce() was running.
+      if (polling && myGeneration === pollGeneration) {
+        pollTimer = setTimeout(tick, POLL_MS);
+      }
+    });
+  };
+  pollTimer = setTimeout(tick, POLL_MS);
+}
+
+async function handleAdStart(cur) {
+  await persistCurrent(true);
+  cur.phase = 'blocked';
+  cur.blocked = true;
+  cur.stale = false;
+  cur.key = null;
+  cur.candidates = [];
+  cur.chroma = null;
+  cur.tuning = null;
+  cur.hasSignal = false;
+  cur.analyzedSeconds = 0;
+  cur.usableFrames = 0;
+  cur.error = null;
+  cur.startedAt = Date.now();
+  cur.lastPersistSignature = '';
+  cur.lastPersistAt = 0;
+  try {
+    await sendToOffscreen({ type: 'set-blocked', blocked: true, sessionId: cur.sessionId });
+  } catch {
+    // Polling will surface a dead capture through 'capture-ended' or retry.
+  }
+  broadcast(true);
+}
+
+async function handleAdEnd(cur) {
+  cur.blocked = false;
+  cur.phase = 'listening';
+  cur.stale = false;
+  cur.key = null;
+  cur.candidates = [];
+  cur.chroma = null;
+  cur.tuning = null;
+  cur.hasSignal = false;
+  cur.analyzedSeconds = 0;
+  cur.usableFrames = 0;
+  cur.startedAt = Date.now();
+  try {
+    await sendToOffscreen({ type: 'set-blocked', blocked: false, sessionId: cur.sessionId });
+  } catch {
+    // handled by capture-ended
+  }
+  broadcast(true);
+}
+
+async function pollOnce() {
+  const cur = current;
+  if (!cur || cur.phase === 'error' || !cur.alive) return;
+  const gen = cur.sessionId;
+
+  let tab;
+  try {
+    tab = await chrome.tabs.get(cur.tabId);
+  } catch {
+    await stopOffscreen();
+    failCurrent(gen, 'Вкладка закрыта', 'Откройте вкладку с видео и нажмите на иконку BeatKey.', '');
+    return;
+  }
+  if (!current || current.sessionId !== gen) return;
+
+  const page = pageFromTab(tab);
+  const newUrlKey = page.url ? cacheKeyFor(page.url) : cur.urlKey;
+
+  // YouTube is a single-page app: "next video" changes the URL without a
+  // reload. Capture survives navigation, so starting over is enough.
+  if (page.url && newUrlKey !== cur.urlKey && countPortsForTab(cur.tabId) > 0) {
+    await startFlow(cur.tabId);
+    return;
+  }
+
+  let changed = false;
+  const mergedPage = mergePageMeta(cur.page, page);
+  if (mergedPage.title !== cur.page.title || mergedPage.favIconUrl !== cur.page.favIconUrl) {
+    cur.page = mergedPage;
+    changed = true;
+  }
+  const tabMuted = Boolean(tab.mutedInfo?.muted);
+  if (tabMuted !== cur.tabMuted) {
+    cur.tabMuted = tabMuted;
+    changed = true;
+  }
+
+  const media = await readMediaState(cur.tabId);
+  if (!current || current.sessionId !== gen) return;
+
+  if (media) {
+    const wasAd = Boolean(cur.media?.isAd);
+    cur.media = media;
+    if (media.isAd && !wasAd && cur.phase !== 'blocked') {
+      await handleAdStart(cur);
+      return;
+    }
+    if (!media.isAd && cur.phase === 'blocked') {
+      await handleAdEnd(cur);
+      return;
+    }
+    if (wasAd !== media.isAd) changed = true;
+  }
+
+  if (changed) broadcast();
+}
+
+// ---------------------------------------------------------------------------
+// Start / stop / reset
+// ---------------------------------------------------------------------------
+
+function resetResultFields(cur) {
+  cur.key = null;
+  cur.candidates = [];
+  cur.chroma = null;
+  cur.tuning = null;
+  cur.hasSignal = false;
+  cur.analyzedSeconds = 0;
+  cur.usableFrames = 0;
+  cur.stale = false;
+  cur.error = null;
+  cur.lastPersistSignature = '';
+  cur.lastPersistAt = 0;
+}
+
+async function startFlow(tabId) {
+  if (countPortsForTab(tabId) === 0) return;
+  if (popupCloseTimer) {
+    clearTimeout(popupCloseTimer);
+    popupCloseTimer = null;
+  }
+
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch (error) {
+    await stopOffscreen();
+    stopPolling();
+    const info = captureErrorMessage(error);
+    current = makeErrorState(tabId, { title: 'Вкладка недоступна', url: '', host: '', favIconUrl: '' }, info);
+    broadcast(true);
+    return;
+  }
+
+  if (countPortsForTab(tabId) === 0) return;
+
+  const page = pageFromTab(tab);
+  const urlKey = page.url ? cacheKeyFor(page.url) : '';
+
+  if (!isCapturableUrl(page.url)) {
+    await stopOffscreen();
+    stopPolling();
+    current = makeErrorState(tabId, page, {
+      title: 'На этой странице захват недоступен',
+      message: 'BeatKey работает на YouTube и других обычных сайтах с видео. Откройте вкладку с видео и нажмите на иконку ещё раз.',
+      detail: page.url || 'URL вкладки недоступен',
+    });
+    broadcast(true);
+    return;
+  }
+
+  // Popup reconnected / reopened while the same session is still running:
+  // reuse it and simply resume updates.
+  const stillAlive = current && current.tabId === tabId && current.urlKey === urlKey && current.alive;
+  if (stillAlive && current.phase !== 'error' && (await hasOffscreen())) {
+    current.page = mergePageMeta(current.page, page);
+    startPolling();
+    broadcast(true);
+    return;
+  }
+
+  // Tear down any previous capture before starting a new one.
+  const gen = ++sessionCounter;
+  stopPolling();
+  await stopOffscreen();
+
+  if (countPortsForTab(tabId) === 0) return;
+
+  const media = await readMediaState(tabId);
+  const tabMuted = Boolean(tab.mutedInfo?.muted);
+  const cached = await readCache(urlKey);
+  const blocked = Boolean(media?.isAd);
+  const now = Date.now();
+
+  const base = {
+    sessionId: gen,
+    tabId,
+    urlKey,
+    page,
+    media,
+    tabMuted,
+    phase: 'starting',
+    stale: false,
+    blocked,
+    alive: false,
+    key: null,
+    candidates: [],
+    chroma: null,
+    tuning: null,
+    analyzedSeconds: 0,
+    usableFrames: 0,
+    hasSignal: false,
+    error: null,
+    startedAt: now,
+    lastPersistSignature: '',
+    lastPersistAt: 0,
+  };
+
+  if (blocked) {
+    base.phase = 'blocked';
+  } else if (cached?.key) {
+    base.key = cached.key;
+    base.candidates = cached.candidates || [];
+    base.chroma = cached.chroma || null;
+    base.tuning = cached.tuning || null;
+    base.analyzedSeconds = cached.analyzedSeconds || 0;
+    base.usableFrames = cached.usableFrames || 0;
+    base.stale = true;
+  }
+
+  current = base;
+  broadcast(true);
+
+  if (countPortsForTab(tabId) === 0) {
+    current = null;
+    broadcast(true);
+    return;
+  }
+
+  let streamId;
+  try {
+    streamId = await getMediaStreamId(tabId);
+  } catch (error) {
+    if (!current || current.sessionId !== gen) return;
+    await stopOffscreen();
+    const info = captureErrorMessage(error);
+    failCurrent(gen, info.title, info.message, info.detail);
+    return;
+  }
+  if (!current || current.sessionId !== gen) return;
+
+  if (countPortsForTab(tabId) === 0) {
+    current = null;
+    broadcast(true);
+    return;
+  }
+
+  try {
+    await ensureOffscreen();
+    const ack = await sendToOffscreen({
+      target: 'offscreen',
+      type: 'start',
+      sessionId: gen,
+      streamId,
+      blocked,
+    });
+    if (!ack?.ok) throw new Error(ack?.error || 'Offscreen document did not start the capture');
+  } catch (error) {
+    if (!current || current.sessionId !== gen) return;
+    await stopOffscreen();
+    const info = captureErrorMessage(error);
+    failCurrent(gen, info.title, info.message, info.detail);
+    return;
+  }
+
+  if (!current || current.sessionId !== gen) return;
+
+  if (countPortsForTab(tabId) === 0) {
+    await stopFlow();
+    return;
+  }
+
+  current.alive = true;
+  if (!current.blocked) {
+    current.phase = 'listening';
+    current.startedAt = Date.now();
+  }
+  startPolling();
+  broadcast(true);
+}
+
+async function stopFlow() {
+  if (current) await persistCurrent(true);
+  stopPolling();
+  const gen = current?.sessionId;
+  if (gen) current.sessionId = -1; // invalidate in-flight messages
+  await stopOffscreen();
+  current = null;
+  broadcast(true);
+}
+
+async function resetFlow(tabId) {
+  const cur = current;
+  if (!cur || cur.phase === 'error' || cur.tabId !== tabId) {
+    await startFlow(tabId);
+    return;
+  }
+  if (attachedPortCount() === 0) return;
+
+  await removeCache(cur.urlKey);
+  resetResultFields(cur);
+  cur.startedAt = Date.now();
+
+  if (cur.phase === 'blocked') {
+    // Nothing to reset in the detector: it is already paused while the ad runs.
+    broadcast(true);
+    return;
+  }
+
+  try {
+    const ack = await sendToOffscreen({ type: 'reset', sessionId: cur.sessionId });
+    if (!ack?.ok) throw new Error(ack?.error || 'reset failed');
+    cur.phase = 'listening';
+    broadcast(true);
+  } catch {
+    // The offscreen document died — rebuild the capture transparently.
+    await startFlow(tabId);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Popup ports
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'popup') return;
+  const info = { tabId: null };
+  portInfos.set(port, info);
+
+  port.onMessage.addListener((message) => {
+    if (!message || typeof message !== 'object') return;
+    if (message.type === 'start' && Number.isInteger(message.tabId)) {
+      info.tabId = message.tabId;
+      if (popupCloseTimer) {
+        clearTimeout(popupCloseTimer);
+        popupCloseTimer = null;
+      }
+      enqueue(() => startFlow(message.tabId));
+    } else if (message.type === 'retry' && Number.isInteger(info.tabId)) {
+      enqueue(() => startFlow(info.tabId));
+    } else if (message.type === 'reset' && Number.isInteger(info.tabId)) {
+      enqueue(() => resetFlow(info.tabId));
+    }
+  });
+
+  port.onDisconnect.addListener(() => {
+    portInfos.delete(port);
+    if (current && info.tabId === current.tabId && attachedPortCount() === 0) {
+      if (popupCloseTimer) clearTimeout(popupCloseTimer);
+      popupCloseTimer = setTimeout(() => {
+        popupCloseTimer = null;
+        enqueue(async () => {
+          if (current && attachedPortCount() === 0) await stopFlow();
+        });
+      }, POPUP_GRACE_MS);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Messages from the offscreen document
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (!message || message.target !== 'background') return;
+
+  if (message.type === 'analysis') {
+    const cur = current;
+    if (!cur || !cur.alive || message.sessionId !== cur.sessionId) return;
+    if (cur.phase === 'blocked' || cur.phase === 'error') return;
+
+    const snap = message.snapshot || {};
+    cur.hasSignal = Boolean(snap.signal);
+    cur.usableFrames = snap.usableFrames || 0;
+    cur.analyzedSeconds = snap.analyzedSeconds || 0;
+    if (snap.tuning) cur.tuning = snap.tuning;
+
+    if (snap.key) {
+      cur.key = snap.key;
+      cur.candidates = snap.candidates || [];
+      cur.chroma = snap.chroma || null;
+      cur.stale = false;
+      persistCurrent(false).catch(() => {});
+    } else if (!cur.key) {
+      cur.candidates = [];
+      cur.chroma = snap.chroma || null;
+    }
+
+    if (cur.phase === 'starting') cur.phase = 'listening';
+    broadcast();
+    return;
+  }
+
+  if (message.type === 'capture-ended') {
+    const cur = current;
+    if (!cur || !cur.alive || message.sessionId !== cur.sessionId) return;
+    // If the popup just closed, the session is being torn down on purpose.
+    if (attachedPortCount() === 0) return;
+    const gen = cur.sessionId;
+    stopOffscreen().catch(() => {});
+    failCurrent(
+      gen,
+      'Захват звука остановился',
+      'Похоже, вкладка перезагрузилась или захват звука был прерван. Нажмите «Повторить», чтобы послушать снова.',
+      '',
+    );
+  }
+});
+
+// Whenever the service worker starts fresh, no popup is connected yet, so
+// any offscreen document left over from a previous worker is stale.
+opChain = stopOffscreen().catch(() => {});
