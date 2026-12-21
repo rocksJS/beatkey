@@ -26,6 +26,8 @@
 
 html {
   width: 372px;
+  height: 588px;
+  overflow: hidden;
   background: var(--bg);
 }
 
@@ -37,7 +39,8 @@ body {
 
 body {
   width: 372px;
-  overflow-x: hidden;
+  height: 588px;
+  overflow: hidden;
   color: var(--text);
   font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
   font-size: 13px;
@@ -59,12 +62,13 @@ summary:focus-visible {
 .app {
   position: relative;
   width: 372px;
-  min-height: 588px;
+  height: 588px;
   padding: 13px 14px 10px;
   display: flex;
   flex-direction: column;
   gap: 9px;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   background:
     radial-gradient(420px 210px at 0% 0%, rgba(201, 247, 111, 0.11), transparent 62%),
     radial-gradient(360px 250px at 100% 8%, rgba(94, 234, 212, 0.1), transparent 64%),
@@ -668,6 +672,34 @@ summary:focus-visible {
   font-family: var(--mono);
   font-size: 11px;
   text-align: center;
+}
+
+.last-track {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  margin-top: 10px;
+  padding: 0 2px;
+}
+
+.last-track-label {
+  flex: none;
+  color: #7f8ca3;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+}
+
+.last-track-name {
+  min-width: 0;
+  overflow: hidden;
+  color: #b3bfd3;
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 /* --------------------------------------------------------------- message */

@@ -38,6 +38,8 @@ const els = {
   listeningTitle: $('listeningTitle'),
   listeningSub: $('listeningSub'),
   elapsed: $('elapsed'),
+  lastTrack: $('lastTrack'),
+  lastTrackName: $('lastTrackName'),
   message: $('message'),
   messageIcon: $('messageIcon'),
   messageTitle: $('messageTitle'),
@@ -128,6 +130,8 @@ let localTab = null;
 let state = null;
 let inactive = false;
 let connectionError = null;
+let lastVerifiedCache = null;
+let displayedKey = null;
 let lastKeySignature = '';
 let lastFaviconUrl = null;
 let copyResetTimer = null;
@@ -170,6 +174,7 @@ function connectPort() {
     if (message.type === 'state') {
       const incoming = message.state;
       if (!incoming) return;
+      if (incoming.lastVerified) lastVerifiedCache = incoming.lastVerified;
       if (incoming.phase === 'idle') {
         state = incoming;
         inactive = false;
@@ -203,7 +208,10 @@ function connectPort() {
 
 function hostFromUrl(rawUrl) {
   try {
-    const host = new URL(rawUrl).hostname.replace(/^www\./, '');
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'file:') return 'Локальный файл';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'вкладка';
+    const host = parsed.hostname.replace(/^www\./, '');
     if (host === 'music.youtube.com') return 'YouTube Music';
     if (host === 'youtube.com' || host === 'm.youtube.com') return 'YouTube';
     return host || 'вкладка';
@@ -214,8 +222,9 @@ function hostFromUrl(rawUrl) {
 
 function trackStateLabel(st) {
   if (!st) return 'звук вкладки';
-  if (st.phase === 'blocked' || st.media?.isAd) return 'реклама';
+  if (st.phase === 'blocked' || st.media?.isAd) return 'вставка';
   if (st.phase === 'error') return 'нет доступа';
+  if (st.phase === 'waiting') return 'ждём звук';
   if (st.tabMuted) return 'звук выключен';
   if (st.media?.paused) return 'на паузе';
   if (st.media?.hasMedia && st.media.playing) return st.media.muted ? 'звук выключен' : 'воспроизводится';
@@ -292,7 +301,8 @@ function getStatus(st) {
   if (inactive) return { text: 'Не активно', tone: 'idle' };
   if (!st) return { text: 'Подключаюсь', tone: 'live' };
   if (st.phase === 'error') return { text: 'Ошибка', tone: 'error' };
-  if (st.phase === 'blocked') return { text: 'Реклама', tone: 'warn' };
+  if (st.phase === 'blocked') return { text: 'Вставка', tone: 'warn' };
+  if (st.phase === 'waiting') return { text: 'Ждём звук', tone: 'live' };
   if (st.phase === 'starting') return { text: st.stale ? 'Уточняю' : 'Подключаюсь', tone: 'live' };
   if (!st.key) return { text: 'Слушаю', tone: 'live' };
   if (isReady(st)) return { text: 'Готово', tone: 'ok' };
@@ -397,7 +407,15 @@ function renderAlternatives(st, key) {
   });
 }
 
-function listeningCopy(st, hasKey, stale) {
+function listeningCopy(st, hasKey, stale, hasPrevious) {
+  if (st.phase === 'waiting') {
+    return {
+      title: 'Ждём звук…',
+      sub: hasPrevious
+        ? 'Прошлый результат сохранён. Включите видео или файл.'
+        : 'Откройте вкладку с видео или файлом.',
+    };
+  }
   if (hasKey) {
     if (stale) {
       return {
@@ -431,30 +449,37 @@ function listeningCopy(st, hasKey, stale) {
     return { title: 'Жду воспроизведение', sub: 'Включите видео — я слушаю вкладку.' };
   }
   if (elapsed > 2.2) {
-    return { title: 'Жду звук', sub: 'Включите видео или музыку на вкладке.' };
+    return { title: 'Ждём звук…', sub: 'Включите видео или музыку на вкладке.' };
   }
   return { title: 'Слушаю вкладку…', sub: 'Первые ноты уже обрабатываются' };
 }
 
 function renderActive(st) {
-  const key = st.key || null;
+  const liveKey = st.key || null;
+  const previous = !liveKey ? st.lastVerified || lastVerifiedCache : null;
+  const prev = previous && previous.key ? previous : null;
+  const isPrevious = Boolean(prev);
+  const key = liveKey || (prev ? prev.key : null);
+  const keyData = isPrevious ? prev : st;
   const hasKey = Boolean(key);
-  const stale = Boolean(key && st.stale);
+  const stale = Boolean(liveKey && st.stale);
   const status = getStatus(st);
   const startedAt = st.startedAt || Date.now();
+  displayedKey = key || null;
 
   els.app.dataset.phase = st.phase || 'listening';
   els.app.classList.toggle('has-key', hasKey);
   els.status.dataset.tone = status.tone;
   els.statusText.textContent = status.text;
   els.resultCard.dataset.kind = '';
-  els.resultCard.classList.toggle('is-stale', stale);
+  els.resultCard.classList.toggle('is-stale', stale || isPrevious);
 
   // Reset notice-related nodes.
   els.message.hidden = true;
   els.copyBtn.hidden = !hasKey;
   els.keyRow.hidden = false;
   els.listening.hidden = false;
+  els.lastTrack.hidden = !isPrevious;
 
   if (hasKey) {
     els.keyNote.textContent = NOTE_NAMES[key.tonic] || key.name;
@@ -471,11 +496,12 @@ function renderActive(st) {
     els.confidenceRow.dataset.level = percent >= 70 ? 'high' : percent >= 48 ? 'mid' : 'low';
     els.confidenceTrack.setAttribute('aria-valuenow', String(percent));
 
-    if (stale) els.resultEyebrow.textContent = 'ТОНАЛЬНОСТЬ · УТОЧНЯЮ';
+    if (isPrevious) els.resultEyebrow.textContent = 'ПРОШЛЫЙ ПРОВЕРЕННЫЙ РЕЗУЛЬТАТ';
+    else if (stale) els.resultEyebrow.textContent = 'ТОНАЛЬНОСТЬ · УТОЧНЯЮ';
     else if (!isReady(st)) els.resultEyebrow.textContent = 'ТОНАЛЬНОСТЬ · ПРЕДВАРИТЕЛЬНО';
     else els.resultEyebrow.textContent = 'ТОНАЛЬНОСТЬ';
 
-    const signature = `${key.tonic}:${key.mode}`;
+    const signature = `${key.tonic}:${key.mode}:${isPrevious ? 'prev' : 'live'}`;
     if (signature !== lastKeySignature) {
       lastKeySignature = signature;
       resetCopyButton();
@@ -486,13 +512,30 @@ function renderActive(st) {
     }
     const copyTitle = `${key.nameAscii || key.name} (${key.camelot})`;
     els.copyBtn.title = `Скопировать: ${copyTitle}`;
+
+    if (isPrevious) {
+      const savedPage = prev.page || {};
+      const name = savedPage.title || hostFromUrl(savedPage.url || '') || 'Без названия';
+      els.lastTrackName.textContent = name;
+      els.lastTrackName.title = savedPage.host ? `${name} · ${savedPage.host}` : name;
+    } else {
+      els.lastTrackName.textContent = '';
+      els.lastTrackName.removeAttribute('title');
+    }
   } else {
     els.keyNote.textContent = '—';
     els.keyMode.textContent = '';
-    els.keyRussian.textContent = st.phase === 'starting' ? 'Подключаюсь к вкладке…' : 'Слушаю вкладку…';
+    els.keyRussian.textContent =
+      st.phase === 'starting'
+        ? 'Подключаюсь к вкладке…'
+        : st.phase === 'waiting'
+          ? 'Ждём звук…'
+          : 'Слушаю вкладку…';
     els.keyBadge.hidden = true;
     els.confidenceRow.hidden = true;
     els.resultEyebrow.textContent = 'ОПРЕДЕЛЯЮ ТОНАЛЬНОСТЬ';
+    els.lastTrackName.textContent = '';
+    els.lastTrackName.removeAttribute('title');
     if (lastKeySignature) {
       lastKeySignature = '';
       resetCopyButton();
@@ -500,20 +543,22 @@ function renderActive(st) {
     els.keyName.classList.remove('key-pop');
   }
 
-  const copy = listeningCopy(st, hasKey, stale);
+  const copy = listeningCopy(st, Boolean(liveKey), stale, isPrevious);
   els.listeningTitle.textContent = copy.title;
   els.listeningSub.textContent = copy.sub;
-  els.listening.classList.toggle('is-compact', hasKey);
-  const quiet = hasKey ? !st.hasSignal : st.phase === 'starting' || !st.hasSignal;
+  els.listening.classList.toggle('is-compact', Boolean(liveKey));
+  const quiet = liveKey ? !st.hasSignal : st.phase === 'starting' || !st.hasSignal;
   els.listening.classList.toggle('is-quiet', quiet);
 
   timerStart = startedAt;
   updateTimerDisplay();
 
-  renderChroma(st, hasKey ? key : null);
-  renderAlternatives(st, hasKey ? key : null);
+  // The previous track's chroma/alternatives are not shown: the spectrum and
+  // alternatives belong to the page currently being listened to.
+  renderChroma(keyData, liveKey);
+  renderAlternatives(keyData, liveKey);
 
-  els.resetBtn.disabled = !hasKey && st.phase === 'starting';
+  els.resetBtn.disabled = st.phase === 'waiting' || (!hasKey && st.phase === 'starting');
 }
 
 function renderNotice({ statusText, tone, kind, icon, title, text, retryLabel, detail, eyebrow, resetDisabled = true }) {
@@ -526,10 +571,12 @@ function renderNotice({ statusText, tone, kind, icon, title, text, retryLabel, d
   els.resultCard.dataset.kind = kind;
   els.resultCard.classList.remove('is-stale');
   els.copyBtn.hidden = true;
+  displayedKey = null;
 
   els.keyRow.hidden = true;
   els.confidenceRow.hidden = true;
   els.listening.hidden = true;
+  els.lastTrack.hidden = true;
   els.chromaCard.hidden = true;
   els.altsCard.hidden = true;
 
@@ -590,12 +637,12 @@ function render() {
   if (st && st.phase === 'blocked') {
     updateTrackView(st.page, st, false);
     renderNotice({
-      statusText: 'Реклама',
+      statusText: 'Вставка',
       tone: 'warn',
       kind: 'ad',
       icon: 'ad',
-      title: 'Идёт реклама',
-      text: 'Как только начнётся видео, BeatKey автоматически продолжит анализ.',
+      title: 'Идёт вставка',
+      text: 'BeatKey поставил анализ на паузу. Как только начнётся видео, он продолжится автоматически.',
     });
     return;
   }
@@ -631,6 +678,7 @@ function render() {
       hasSignal: false,
       stale: false,
       startedAt: pseudoStartedAt,
+      lastVerified: lastVerifiedCache,
     };
     updateTrackView(localTab, null, false);
     renderActive(pseudo);
@@ -647,8 +695,7 @@ function render() {
 // ---------------------------------------------------------------------------
 
 els.copyBtn.addEventListener('click', async () => {
-  const st = !inactive && state && state.tabId === tabId ? state : null;
-  const key = st?.key;
+  const key = displayedKey;
   if (!key) return;
   const text = `${key.nameAscii || key.name} (${key.camelot})`;
 
@@ -732,7 +779,18 @@ window.addEventListener('pagehide', () => {
 // Boot
 // ---------------------------------------------------------------------------
 
+async function loadLastVerified() {
+  try {
+    const stored = await chrome.storage.local.get('beatkey.lastVerified');
+    const entry = stored?.['beatkey.lastVerified'];
+    if (entry && entry.key) lastVerifiedCache = entry;
+  } catch {
+    // Best-effort: the popup still works without the previous result.
+  }
+}
+
 async function init() {
+  await loadLastVerified();
   render();
   tickTimer = setInterval(updateTimerDisplay, 250);
 

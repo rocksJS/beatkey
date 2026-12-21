@@ -11,6 +11,11 @@
 const OFFSCREEN_PATH = 'offscreen.html';
 const CACHE_PREFIX = 'beatkey.cache.';
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const LAST_VERIFIED_KEY = 'beatkey.lastVerified';
+// Same readiness bar as the popup: a result is "fully verified" only once
+// enough overlapping windows have been heard and the estimate is firm.
+const READY_MIN_FRAMES = 8;
+const READY_MIN_CONFIDENCE = 0.76;
 const POPUP_GRACE_MS = 250;
 const POLL_MS = 700;
 
@@ -25,6 +30,15 @@ let polling = false;
 let pollGeneration = 0;
 let lastBroadcastJson = '';
 let opChain = null;
+let lastVerified = null;
+
+const lastVerifiedLoaded = chrome.storage.local
+  .get(LAST_VERIFIED_KEY)
+  .then((stored) => {
+    const entry = stored?.[LAST_VERIFIED_KEY];
+    if (entry && entry.key) lastVerified = entry;
+  })
+  .catch(() => {});
 
 // ---------------------------------------------------------------------------
 // Small Chrome API helpers
@@ -102,16 +116,41 @@ function isCapturableUrl(rawUrl) {
   if (!rawUrl) return false;
   try {
     const url = new URL(rawUrl);
-    return url.protocol === 'http:' || url.protocol === 'https:';
+    return url.protocol === 'http:' || url.protocol === 'https:' || url.protocol === 'file:';
   } catch {
     return false;
   }
+}
+
+function isFileUrl(rawUrl) {
+  try {
+    return new URL(rawUrl).protocol === 'file:';
+  } catch {
+    return false;
+  }
+}
+
+async function isAllowedFileSchemeAccess() {
+  try {
+    return Boolean(await chrome.extension.isAllowedFileSchemeAccess());
+  } catch {
+    return true;
+  }
+}
+
+function fileAccessError(detail = '') {
+  return {
+    title: 'Нужно включить доступ к файлам',
+    message: 'Откройте chrome://extensions, нажмите «Подробнее» у BeatKey и включите «Разрешить доступ к файлам». Затем снова нажмите на иконку BeatKey на вкладке с файлом.',
+    detail,
+  };
 }
 
 /** Stable cache key: YouTube videos are shared across reloads/tabs. */
 function cacheKeyFor(rawUrl) {
   try {
     const url = new URL(rawUrl);
+    if (url.protocol === 'file:') return `file:${decodeURIComponent(url.pathname)}`;
     const host = url.hostname.replace(/^(www|m|music)\./, '').toLowerCase();
     if (host === 'youtube.com' && url.pathname === '/watch') {
       const videoId = url.searchParams.get('v');
@@ -149,14 +188,40 @@ function pageFromTab(tab) {
   let url = tab.url || '';
   try {
     const parsed = new URL(url);
-    host = parsed.hostname.replace(/^www\./, '');
-    if (host === 'music.youtube.com') host = 'YouTube Music';
-    else if (host === 'youtube.com' || host === 'm.youtube.com') host = 'YouTube';
+    if (parsed.protocol === 'file:') {
+      host = 'Локальный файл';
+    } else if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      host = parsed.hostname.replace(/^www\./, '');
+      if (host === 'music.youtube.com') host = 'YouTube Music';
+      else if (host === 'youtube.com' || host === 'm.youtube.com') host = 'YouTube';
+    } else {
+      host = '';
+    }
   } catch {
     host = '';
   }
   const rawTitle = String(tab.title || '').trim();
-  const title = rawTitle && !looksLikeUrlTitle(rawTitle) ? rawTitle : '';
+  let title = rawTitle && !looksLikeUrlTitle(rawTitle) ? rawTitle : '';
+  if (isFileUrl(url)) {
+    // Chrome's built-in media player titles the tab with a percent-encoded
+    // file name ("%5Bfree%5D beat.mp3"). Prefer the decoded file name there.
+    try {
+      const fileName = decodeURIComponent(new URL(url).pathname.split('/').filter(Boolean).pop() || '');
+      if (!title) {
+        title = fileName;
+      } else if (fileName) {
+        let decodedTitle = '';
+        try {
+          decodedTitle = decodeURIComponent(rawTitle);
+        } catch {
+          decodedTitle = rawTitle;
+        }
+        if (decodedTitle === fileName) title = fileName;
+      }
+    } catch {
+      // keep whatever title we already have
+    }
+  }
   return {
     title: title || 'Без названия',
     url,
@@ -181,7 +246,11 @@ function mergePageMeta(currentPage, freshPage) {
  * Must be completely self-contained.
  */
 function readPageMedia() {
-  const players = Array.from(document.querySelectorAll('.html5-video-player'));
+  const host = location.hostname;
+  const isYouTube = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be';
+  // YouTube marks its in-player ad breaks with these classes. Only trust them
+  // on YouTube itself so other sites can never trigger the "insert" state.
+  const players = isYouTube ? Array.from(document.querySelectorAll('.html5-video-player')) : [];
   const isAd = players.some(
     (player) => player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting'),
   );
@@ -198,9 +267,8 @@ function readPageMedia() {
     allElements[0] ||
     null;
 
-  const host = location.hostname;
   const info = {
-    isYouTube: host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be',
+    isYouTube,
     isAd,
     hasMedia: Boolean(active),
     playing: false,
@@ -286,6 +354,55 @@ async function removeCache(urlKey) {
 }
 
 // ---------------------------------------------------------------------------
+// Last fully verified result (persists across tabs and browser restarts)
+// ---------------------------------------------------------------------------
+
+function isVerifiedKey(cur) {
+  return Boolean(
+    cur &&
+      cur.key &&
+      !cur.stale &&
+      (cur.usableFrames || 0) >= READY_MIN_FRAMES &&
+      (cur.key.confidence || 0) >= READY_MIN_CONFIDENCE,
+  );
+}
+
+function lastVerifiedSignatureOf(cur) {
+  if (!cur || !cur.key) return '';
+  const title = cur.page?.title || '';
+  return `${cur.urlKey}|${cur.key.tonic}:${cur.key.mode}|${title}`;
+}
+
+async function persistLastVerified(force = false) {
+  const cur = current;
+  if (!isVerifiedKey(cur)) return;
+  const signature = lastVerifiedSignatureOf(cur);
+  if (!force && signature === cur.lastVerifiedSignature) return;
+  cur.lastVerifiedSignature = signature;
+  const record = {
+    savedAt: Date.now(),
+    key: cur.key,
+    candidates: cur.candidates || [],
+    chroma: cur.chroma || null,
+    tuning: cur.tuning || null,
+    analyzedSeconds: cur.analyzedSeconds || 0,
+    usableFrames: cur.usableFrames || 0,
+    page: {
+      title: cur.page?.title || '',
+      url: cur.page?.url || '',
+      host: cur.page?.host || '',
+      favIconUrl: cur.page?.favIconUrl || '',
+    },
+  };
+  lastVerified = record;
+  try {
+    await chrome.storage.local.set({ [LAST_VERIFIED_KEY]: record });
+  } catch {
+    // Remembering the previous result is best-effort and must never break analysis.
+  }
+}
+
+// ---------------------------------------------------------------------------
 // State -> popup
 // ---------------------------------------------------------------------------
 
@@ -308,6 +425,7 @@ function publicState() {
     hasSignal: cur.hasSignal,
     error: cur.error,
     startedAt: cur.startedAt,
+    lastVerified,
     updatedAt: Date.now(),
   };
 }
@@ -347,11 +465,25 @@ function attachedPortCount() {
 // Errors
 // ---------------------------------------------------------------------------
 
-function captureErrorMessage(error) {
+function captureErrorMessage(error, pageUrl = '') {
   const detail = String(error?.message || error || 'Unknown error');
   const lower = detail.toLowerCase();
+  const filePage = isFileUrl(pageUrl);
 
+  if (
+    lower.includes('permission dismissed') ||
+    lower.includes('notallowed') ||
+    lower.includes('not allowed')
+  ) {
+    if (filePage) return fileAccessError(detail);
+    return {
+      title: 'Chrome не дал доступ к звуку',
+      message: 'Закройте окно BeatKey и снова нажмите на иконку расширения. Если не поможет — обновите вкладку с видео.',
+      detail,
+    };
+  }
   if (lower.includes('not been invoked') || lower.includes('activetab') || lower.includes('permission')) {
+    if (filePage) return fileAccessError(detail);
     return {
       title: 'Нужно нажать на иконку ещё раз',
       message: 'Chrome не выдал доступ к этой вкладке. Закройте окно BeatKey и снова нажмите на иконку расширения.',
@@ -366,9 +498,10 @@ function captureErrorMessage(error) {
     lower.includes('not capturable') ||
     lower.includes('not supported')
   ) {
+    if (filePage) return fileAccessError(detail);
     return {
       title: 'На этой странице захват недоступен',
-      message: 'BeatKey работает на YouTube и других обычных сайтах с видео. Откройте вкладку с видео и нажмите на иконку ещё раз.',
+      message: 'BeatKey работает на YouTube, в локальных файлах и на других обычных сайтах с видео. Откройте вкладку с видео или файлом и нажмите на иконку ещё раз.',
       detail,
     };
   }
@@ -383,13 +516,6 @@ function captureErrorMessage(error) {
     return {
       title: 'Не удалось начать захват звука',
       message: 'Возможно, звук этой вкладки уже захватывает другое расширение или программа. Остановите её и попробуйте снова.',
-      detail,
-    };
-  }
-  if (lower.includes('permission dismissed') || lower.includes('notallowed') || lower.includes('not allowed')) {
-    return {
-      title: 'Chrome не дал доступ к звуку',
-      message: 'Закройте окно BeatKey и снова нажмите на иконку расширения. Если не поможет — обновите вкладку с видео.',
       detail,
     };
   }
@@ -442,6 +568,45 @@ function makeErrorState(tabId, page, error) {
   };
 }
 
+function makeWaitingState(tabId, page) {
+  return {
+    sessionId: ++sessionCounter,
+    tabId,
+    urlKey: '',
+    page,
+    media: null,
+    tabMuted: false,
+    phase: 'waiting',
+    stale: false,
+    blocked: false,
+    alive: false,
+    key: null,
+    candidates: [],
+    chroma: null,
+    tuning: null,
+    analyzedSeconds: 0,
+    usableFrames: 0,
+    hasSignal: false,
+    error: null,
+    startedAt: Date.now(),
+    lastPersistSignature: '',
+    lastPersistAt: 0,
+    lastVerifiedSignature: '',
+  };
+}
+
+function isUnavailablePageError(error) {
+  const detail = String(error?.message || error || '').toLowerCase();
+  return (
+    detail.includes('chrome://') ||
+    detail.includes('chrome-extension://') ||
+    detail.includes('webstore') ||
+    detail.includes('cannot be captured') ||
+    detail.includes('not capturable') ||
+    detail.includes('not supported')
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Polling: ads, pause, navigation, metadata
 // ---------------------------------------------------------------------------
@@ -475,6 +640,7 @@ function startPolling() {
 
 async function handleAdStart(cur) {
   await persistCurrent(true);
+  await persistLastVerified(true);
   cur.phase = 'blocked';
   cur.blocked = true;
   cur.stale = false;
@@ -489,6 +655,7 @@ async function handleAdStart(cur) {
   cur.startedAt = Date.now();
   cur.lastPersistSignature = '';
   cur.lastPersistAt = 0;
+  cur.lastVerifiedSignature = '';
   try {
     await sendToOffscreen({ type: 'set-blocked', blocked: true, sessionId: cur.sessionId });
   } catch {
@@ -508,6 +675,7 @@ async function handleAdEnd(cur) {
   cur.hasSignal = false;
   cur.analyzedSeconds = 0;
   cur.usableFrames = 0;
+  cur.lastVerifiedSignature = '';
   cur.startedAt = Date.now();
   try {
     await sendToOffscreen({ type: 'set-blocked', blocked: false, sessionId: cur.sessionId });
@@ -560,6 +728,11 @@ async function pollOnce() {
   if (media) {
     const wasAd = Boolean(cur.media?.isAd);
     cur.media = media;
+    if (cur.phase === 'waiting' && media.hasMedia) {
+      cur.phase = 'listening';
+      cur.startedAt = Date.now();
+      changed = true;
+    }
     if (media.isAd && !wasAd && cur.phase !== 'blocked') {
       await handleAdStart(cur);
       return;
@@ -590,6 +763,7 @@ function resetResultFields(cur) {
   cur.error = null;
   cur.lastPersistSignature = '';
   cur.lastPersistAt = 0;
+  cur.lastVerifiedSignature = '';
 }
 
 async function startFlow(tabId) {
@@ -619,11 +793,17 @@ async function startFlow(tabId) {
   if (!isCapturableUrl(page.url)) {
     await stopOffscreen();
     stopPolling();
-    current = makeErrorState(tabId, page, {
-      title: 'На этой странице захват недоступен',
-      message: 'BeatKey работает на YouTube и других обычных сайтах с видео. Откройте вкладку с видео и нажмите на иконку ещё раз.',
-      detail: page.url || 'URL вкладки недоступен',
-    });
+    await lastVerifiedLoaded;
+    current = makeWaitingState(tabId, page);
+    broadcast(true);
+    return;
+  }
+
+  if (isFileUrl(page.url) && !(await isAllowedFileSchemeAccess())) {
+    if (countPortsForTab(tabId) === 0) return;
+    await stopOffscreen();
+    stopPolling();
+    current = makeErrorState(tabId, page, fileAccessError(page.url));
     broadcast(true);
     return;
   }
@@ -649,7 +829,9 @@ async function startFlow(tabId) {
   const tabMuted = Boolean(tab.mutedInfo?.muted);
   const cached = await readCache(urlKey);
   const blocked = Boolean(media?.isAd);
+  const emptyPage = !media || !media.hasMedia;
   const now = Date.now();
+  await lastVerifiedLoaded;
 
   const base = {
     sessionId: gen,
@@ -673,11 +855,12 @@ async function startFlow(tabId) {
     startedAt: now,
     lastPersistSignature: '',
     lastPersistAt: 0,
+    lastVerifiedSignature: '',
   };
 
   if (blocked) {
     base.phase = 'blocked';
-  } else if (cached?.key) {
+  } else if (cached?.key && !emptyPage) {
     base.key = cached.key;
     base.candidates = cached.candidates || [];
     base.chroma = cached.chroma || null;
@@ -685,6 +868,8 @@ async function startFlow(tabId) {
     base.analyzedSeconds = cached.analyzedSeconds || 0;
     base.usableFrames = cached.usableFrames || 0;
     base.stale = true;
+  } else if (emptyPage) {
+    base.phase = 'waiting';
   }
 
   current = base;
@@ -702,7 +887,14 @@ async function startFlow(tabId) {
   } catch (error) {
     if (!current || current.sessionId !== gen) return;
     await stopOffscreen();
-    const info = captureErrorMessage(error);
+    if (isUnavailablePageError(error) && !isFileUrl(page.url)) {
+      stopPolling();
+      await lastVerifiedLoaded;
+      current = makeWaitingState(tabId, page);
+      broadcast(true);
+      return;
+    }
+    const info = captureErrorMessage(error, page.url);
     failCurrent(gen, info.title, info.message, info.detail);
     return;
   }
@@ -727,7 +919,7 @@ async function startFlow(tabId) {
   } catch (error) {
     if (!current || current.sessionId !== gen) return;
     await stopOffscreen();
-    const info = captureErrorMessage(error);
+    const info = captureErrorMessage(error, page.url);
     failCurrent(gen, info.title, info.message, info.detail);
     return;
   }
@@ -740,7 +932,7 @@ async function startFlow(tabId) {
   }
 
   current.alive = true;
-  if (!current.blocked) {
+  if (!current.blocked && current.phase === 'starting') {
     current.phase = 'listening';
     current.startedAt = Date.now();
   }
@@ -749,7 +941,10 @@ async function startFlow(tabId) {
 }
 
 async function stopFlow() {
-  if (current) await persistCurrent(true);
+  if (current) {
+    await persistCurrent(true);
+    await persistLastVerified(true);
+  }
   stopPolling();
   const gen = current?.sessionId;
   if (gen) current.sessionId = -1; // invalidate in-flight messages
@@ -855,7 +1050,13 @@ chrome.runtime.onMessage.addListener((message) => {
       cur.chroma = snap.chroma || null;
     }
 
-    if (cur.phase === 'starting') cur.phase = 'listening';
+    if (cur.phase === 'starting') {
+      cur.phase = 'listening';
+    } else if (cur.phase === 'waiting' && (snap.signal || snap.key)) {
+      cur.phase = 'listening';
+      cur.startedAt = Date.now();
+    }
+    persistLastVerified(false).catch(() => {});
     broadcast();
     return;
   }
