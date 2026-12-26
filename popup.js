@@ -8,6 +8,14 @@
  */
 
 import { DIATONIC_MAJOR, DIATONIC_MINOR, NOTE_NAMES } from './key-detector.js';
+import {
+  MP3_CONFIG_KEY,
+  DEFAULT_MP3_CONFIG,
+  normalizeEndpoint,
+  originPatternFor,
+  isLocalEndpoint,
+  normalizeYouTubeUrl,
+} from './mp3-service.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -53,6 +61,16 @@ const els = {
   altsCard: $('altsCard'),
   altsList: $('altsList'),
   resetBtn: $('resetBtn'),
+  mp3Btn: $('mp3Btn'),
+  mp3BtnLabel: $('mp3BtnLabel'),
+  mp3SettingsBtn: $('mp3SettingsBtn'),
+  mp3Settings: $('mp3Settings'),
+  mp3Endpoint: $('mp3Endpoint'),
+  mp3Bitrate: $('mp3Bitrate'),
+  mp3SaveBtn: $('mp3SaveBtn'),
+  mp3SettingsHint: $('mp3SettingsHint'),
+  mp3Toast: $('mp3Toast'),
+  mp3ToastText: $('mp3ToastText'),
 };
 
 // ---------------------------------------------------------------------------
@@ -139,6 +157,9 @@ let resetUnlockTimer = null;
 let timerStart = null;
 let pseudoStartedAt = Date.now();
 let tickTimer = null;
+let mp3State = { status: 'idle' };
+let mp3Config = { ...DEFAULT_MP3_CONFIG };
+let mp3HintTimer = null;
 
 function send(message) {
   if (!port) return;
@@ -174,6 +195,13 @@ function connectPort() {
     if (message.type === 'state') {
       const incoming = message.state;
       if (!incoming) return;
+      if (incoming.mp3) {
+        mp3State = incoming.mp3;
+        if (incoming.phase === 'idle') {
+          renderMp3();
+          return;
+        }
+      }
       if (incoming.lastVerified) lastVerifiedCache = incoming.lastVerified;
       if (incoming.phase === 'idle') {
         state = incoming;
@@ -600,7 +628,84 @@ function renderNotice({ statusText, tone, kind, icon, title, text, retryLabel, d
   els.keyName.classList.remove('key-pop');
 }
 
+// ---------------------------------------------------------------------------
+// MP3 download UI
+// ---------------------------------------------------------------------------
+
+function renderMp3() {
+  const status = mp3State.status || 'idle';
+  const busy = status === 'requesting' || status === 'downloading';
+  els.mp3Btn.disabled = busy;
+  els.mp3Btn.classList.toggle('is-busy', busy);
+  els.mp3BtnLabel.textContent = busy ? (status === 'requesting' ? 'Готовлю…' : 'Скачиваю…') : 'Скачать MP3';
+
+  if (status === 'idle' || !mp3State.message) {
+    els.mp3Toast.hidden = true;
+    els.mp3ToastText.textContent = '';
+    return;
+  }
+  const tone = status === 'error' ? 'error' : status === 'done' ? 'ok' : 'info';
+  els.mp3Toast.hidden = false;
+  els.mp3Toast.dataset.tone = tone;
+  els.mp3ToastText.textContent = mp3State.message;
+}
+
+function setLocalMp3(state) {
+  mp3State = state;
+  renderMp3();
+}
+
+async function copyToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Fall back to execCommand below.
+  }
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.top = '-1000px';
+    area.style.opacity = '0';
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function loadMp3ConfigFromStorage() {
+  try {
+    const stored = await chrome.storage.local.get(MP3_CONFIG_KEY);
+    mp3Config = { ...DEFAULT_MP3_CONFIG, ...(stored?.[MP3_CONFIG_KEY] || {}) };
+  } catch {
+    mp3Config = { ...DEFAULT_MP3_CONFIG };
+  }
+  els.mp3Endpoint.value = mp3Config.endpoint || '';
+  const bitrate = String(mp3Config.bitrate || DEFAULT_MP3_CONFIG.bitrate);
+  if (Array.from(els.mp3Bitrate.options).some((option) => option.value === bitrate)) {
+    els.mp3Bitrate.value = bitrate;
+  }
+}
+
+function showMp3SettingsHint(text, tone = 'ok') {
+  els.mp3SettingsHint.hidden = false;
+  els.mp3SettingsHint.dataset.tone = tone;
+  els.mp3SettingsHint.textContent = text;
+  if (mp3HintTimer) clearTimeout(mp3HintTimer);
+  mp3HintTimer = setTimeout(() => {
+    mp3HintTimer = null;
+    els.mp3SettingsHint.hidden = true;
+  }, 4500);
+}
+
 function render() {
+  renderMp3();
   const st =
     !inactive && state && state.tabId === tabId && state.phase !== 'idle' ? state : null;
 
@@ -759,12 +864,107 @@ els.resetBtn.addEventListener('click', () => {
   }, 700);
 });
 
+els.mp3SettingsBtn.addEventListener('click', () => {
+  const willOpen = els.mp3Settings.hidden;
+  els.mp3Settings.hidden = !willOpen;
+  els.mp3SettingsBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  if (willOpen) {
+    els.mp3Endpoint.focus();
+    els.mp3Endpoint.select();
+    els.mp3Settings.scrollIntoView({ block: 'nearest' });
+  }
+});
+
+els.mp3SaveBtn.addEventListener('click', async () => {
+  const endpoint = normalizeEndpoint(els.mp3Endpoint.value);
+  if (!endpoint) {
+    showMp3SettingsHint('Укажите корректный http(s)-адрес сервиса', 'error');
+    return;
+  }
+  const bitrate = els.mp3Bitrate.value || DEFAULT_MP3_CONFIG.bitrate;
+  mp3Config = { endpoint, bitrate };
+  try {
+    await chrome.storage.local.set({ [MP3_CONFIG_KEY]: mp3Config });
+  } catch {
+    showMp3SettingsHint('Не удалось сохранить настройки', 'error');
+    return;
+  }
+  els.mp3Endpoint.value = endpoint;
+  showMp3SettingsHint('Сохранено', 'ok');
+  if (mp3State.status === 'error' || mp3State.status === 'done') setLocalMp3({ status: 'idle' });
+});
+
+els.mp3Btn.addEventListener('click', async () => {
+  if (mp3State.status === 'requesting' || mp3State.status === 'downloading') return;
+
+  const st = !inactive && state && state.tabId === tabId ? state : null;
+  const rawUrl = String(st?.page?.url || localTab?.url || '').trim();
+  // Canonical watch link without playlist/theme/tracking parameters.
+  const url = normalizeYouTubeUrl(rawUrl);
+  const title = st?.page?.title || localTab?.title || '';
+  if (!url) {
+    setLocalMp3({
+      status: 'error',
+      message: 'Кнопка работает на YouTube: откройте видео и нажмите «Скачать MP3» ещё раз.',
+    });
+    return;
+  }
+
+  const endpoint = normalizeEndpoint(mp3Config.endpoint || els.mp3Endpoint.value);
+  if (!endpoint) {
+    const copiedNoEndpoint = await copyToClipboard(url);
+    setLocalMp3({
+      status: 'error',
+      message: copiedNoEndpoint
+        ? 'Ссылка скопирована, но не указан адрес MP3-сервиса. Откройте настройки (шестерёнка) и укажите сервер.'
+        : 'Не указан адрес MP3-сервиса. Откройте настройки (шестерёнка) и укажите сервер.',
+    });
+    return;
+  }
+
+  // Remote services need a runtime host permission (must be requested from a
+  // user gesture, i.e. right here in the click handler).
+  if (!isLocalEndpoint(endpoint) && chrome.permissions) {
+    try {
+      const granted = await chrome.permissions.request({ origins: [originPatternFor(endpoint)] });
+      if (!granted) {
+        setLocalMp3({
+          status: 'error',
+          message: 'Без разрешения на доступ к домену сервиса скачивание невозможно.',
+        });
+        return;
+      }
+    } catch {
+      // Fall through: the service worker will report a clear permission error.
+    }
+  }
+
+  // 1. Copy the video link to the clipboard, 2. hand it to the service.
+  const copied = await copyToClipboard(url);
+  mp3State = {
+    status: 'requesting',
+    message: copied ? 'Ссылка скопирована. Отправляю её в сервис…' : 'Отправляю ссылку в сервис…',
+  };
+  renderMp3();
+
+  const key = displayedKey
+    ? {
+        tonic: displayedKey.tonic,
+        mode: displayedKey.mode,
+        nameAscii: displayedKey.nameAscii,
+        camelot: displayedKey.camelot,
+      }
+    : null;
+  send({ type: 'mp3-download', url, title, key });
+});
+
 window.addEventListener('pagehide', () => {
   closing = true;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   if (tickTimer) clearInterval(tickTimer);
   if (copyResetTimer) clearTimeout(copyResetTimer);
   if (resetUnlockTimer) clearTimeout(resetUnlockTimer);
+  if (mp3HintTimer) clearTimeout(mp3HintTimer);
   if (port) {
     try {
       port.disconnect();
@@ -791,6 +991,7 @@ async function loadLastVerified() {
 
 async function init() {
   await loadLastVerified();
+  await loadMp3ConfigFromStorage();
   render();
   tickTimer = setInterval(updateTimerDisplay, 250);
 

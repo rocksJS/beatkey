@@ -1018,6 +1018,216 @@ summary:focus-visible {
   cursor: default;
 }
 
+/* ------------------------------------------------------------------- mp3 */
+
+.footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mp3-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(201, 247, 111, 0.28);
+  background: rgba(201, 247, 111, 0.11);
+  color: #e7ffb8;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, transform 0.1s, opacity 0.15s;
+}
+
+.mp3-btn:hover:not(:disabled) {
+  background: rgba(201, 247, 111, 0.2);
+  border-color: rgba(201, 247, 111, 0.42);
+}
+
+.mp3-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.mp3-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mp3-btn.is-busy svg {
+  animation: mp3bounce 0.9s ease-in-out infinite;
+}
+
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 27px;
+  height: 27px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  color: #8f9db4;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.icon-btn:hover,
+.icon-btn[aria-expanded="true"] {
+  color: #e8eef8;
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.mp3-toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(17, 22, 33, 0.86);
+  color: #cfd9e8;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.mp3-toast-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: #9aa7bd;
+}
+
+.mp3-toast[data-tone="info"] {
+  border-color: rgba(94, 234, 212, 0.24);
+  background: rgba(94, 234, 212, 0.07);
+}
+
+.mp3-toast[data-tone="info"] .mp3-toast-dot {
+  background: var(--mint);
+  animation: dotPulse 1.7s ease-out infinite;
+}
+
+.mp3-toast[data-tone="ok"] {
+  border-color: rgba(201, 247, 111, 0.28);
+  background: rgba(201, 247, 111, 0.08);
+  color: #e2ffb3;
+}
+
+.mp3-toast[data-tone="ok"] .mp3-toast-dot {
+  background: var(--lime);
+}
+
+.mp3-toast[data-tone="error"] {
+  border-color: rgba(251, 113, 133, 0.28);
+  background: rgba(251, 113, 133, 0.08);
+  color: #ffd0d6;
+}
+
+.mp3-toast[data-tone="error"] .mp3-toast-dot {
+  background: var(--rose);
+}
+
+.mp3-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.mp3-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  color: #8b99b0;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.4px;
+}
+
+.mp3-field input,
+.mp3-field select {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(0, 0, 0, 0.28);
+  color: #e7edf6;
+  font-family: inherit;
+  font-size: 11.5px;
+  outline: none;
+}
+
+.mp3-field input:focus,
+.mp3-field select:focus {
+  border-color: rgba(94, 234, 212, 0.55);
+  box-shadow: 0 0 0 2px rgba(94, 234, 212, 0.12);
+}
+
+.mp3-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.mp3-field-bitrate {
+  flex: 0 0 112px;
+}
+
+.mp3-save-btn {
+  flex: 1;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid rgba(201, 247, 111, 0.3);
+  background: rgba(201, 247, 111, 0.12);
+  color: #e7ffb8;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.mp3-save-btn:hover {
+  background: rgba(201, 247, 111, 0.2);
+}
+
+.mp3-note {
+  margin: 0;
+  color: #7f8da4;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.mp3-hint {
+  margin: 0;
+  color: #9be8d8;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.mp3-hint[data-tone="error"] {
+  color: #ffb3bd;
+}
+
+@keyframes mp3bounce {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(2px);
+  }
+}
+
 /* ------------------------------------------------------------- animations */
 
 @keyframes dotPulse {

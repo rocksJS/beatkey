@@ -8,6 +8,18 @@
  * open/close/retry clicks cannot leave a dangling capture behind.
  */
 
+import {
+  MP3_CONFIG_KEY,
+  DEFAULT_MP3_CONFIG,
+  normalizeEndpoint,
+  originPatternFor,
+  isLocalEndpoint,
+  buildAudioRequest,
+  buildMp3Filename,
+  interpretServiceResponse,
+  describeNetworkError,
+} from './mp3-service.js';
+
 const OFFSCREEN_PATH = 'offscreen.html';
 const CACHE_PREFIX = 'beatkey.cache.';
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
@@ -31,6 +43,9 @@ let pollGeneration = 0;
 let lastBroadcastJson = '';
 let opChain = null;
 let lastVerified = null;
+/** State of the "Download MP3" feature, shared with every popup. */
+let mp3State = { status: 'idle' };
+const MP3_REQUEST_TIMEOUT_MS = 90000;
 
 const lastVerifiedLoaded = chrome.storage.local
   .get(LAST_VERIFIED_KEY)
@@ -407,9 +422,10 @@ async function persistLastVerified(force = false) {
 // ---------------------------------------------------------------------------
 
 function publicState() {
-  if (!current) return { phase: 'idle' };
+  if (!current) return { phase: 'idle', mp3: mp3State };
   const cur = current;
   return {
+    mp3: mp3State,
     phase: cur.phase,
     stale: cur.stale,
     tabId: cur.tabId,
@@ -438,7 +454,7 @@ function broadcast(force = false) {
 
   for (const [port, info] of portInfos) {
     try {
-      if (current && info.tabId === current.tabId) {
+      if (!current || info.tabId === current.tabId) {
         port.postMessage({ type: 'state', state });
       } else {
         port.postMessage({ type: 'inactive' });
@@ -983,6 +999,156 @@ async function resetFlow(tabId) {
 }
 
 // ---------------------------------------------------------------------------
+// MP3 download through a cobalt-compatible service
+// ---------------------------------------------------------------------------
+
+async function loadMp3Config() {
+  try {
+    const stored = await chrome.storage.local.get(MP3_CONFIG_KEY);
+    return { ...DEFAULT_MP3_CONFIG, ...(stored?.[MP3_CONFIG_KEY] || {}) };
+  } catch {
+    return { ...DEFAULT_MP3_CONFIG };
+  }
+}
+
+function setMp3State(next) {
+  mp3State = { status: 'idle', ...next };
+  lastBroadcastJson = '';
+  broadcast(true);
+}
+
+function describeDownloadInterruption(reason) {
+  const code = String(reason || 'UNKNOWN');
+  if (/SERVER_FORBIDDEN|SERVER_BAD_CONTENT|SERVER_FAILED/i.test(code)) {
+    return 'Сервис запретил скачивание файла или ссылка устарела. Попробуйте ещё раз.';
+  }
+  if (/NETWORK|TIMEOUT|CRASH/i.test(code)) {
+    return 'Загрузка прервалась из-за сети. Проверьте соединение и попробуйте ещё раз.';
+  }
+  if (/USER_CANCELED|USER_SHUTDOWN/i.test(code)) {
+    return 'Скачивание отменено.';
+  }
+  if (/FILE_/.test(code)) {
+    return 'Не удалось сохранить файл в папку загрузок.';
+  }
+  return `Загрузка прервалась (${code}). Попробуйте ещё раз.`;
+}
+
+async function startMp3Download(message) {
+  if (mp3State.status === 'requesting' || mp3State.status === 'downloading') return;
+
+  const videoUrl = String(message.url || '');
+  const config = await loadMp3Config();
+  const endpoint = normalizeEndpoint(message.endpoint || config.endpoint);
+  const bitrate = String(message.bitrate || config.bitrate || DEFAULT_MP3_CONFIG.bitrate);
+
+  if (!endpoint) {
+    setMp3State({ status: 'error', message: 'Не указан адрес MP3-сервиса. Откройте настройки (шестерёнка) и укажите сервер.' });
+    return;
+  }
+
+  let body;
+  try {
+    body = buildAudioRequest(videoUrl, bitrate);
+  } catch {
+    setMp3State({
+      status: 'error',
+      message: 'Эта кнопка работает только на YouTube: откройте видео и нажмите «Скачать MP3» ещё раз.',
+    });
+    return;
+  }
+
+  // Remote instances require a runtime host permission (requested by the popup
+  // on the user's click). Local services are covered by host_permissions.
+  if (!isLocalEndpoint(endpoint)) {
+    let granted = false;
+    try {
+      granted = await chrome.permissions.contains({ origins: [originPatternFor(endpoint)] });
+    } catch {
+      granted = false;
+    }
+    if (!granted) {
+      setMp3State({
+        status: 'error',
+        message: 'Нужно разрешить расширению доступ к домену сервиса. Нажмите «Скачать MP3» ещё раз и подтвердите запрос.',
+      });
+      return;
+    }
+  }
+
+  setMp3State({ status: 'requesting', message: 'Ссылка скопирована. Отправляю её в сервис…' });
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), MP3_REQUEST_TIMEOUT_MS);
+  let result;
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    const data = await response.json().catch(() => null);
+    result = interpretServiceResponse(data, response.status);
+  } catch (error) {
+    result = { ok: false, code: 'network', message: describeNetworkError(error) };
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!result.ok) {
+    setMp3State({ status: 'error', message: result.message });
+    return;
+  }
+
+  const filename = buildMp3Filename(message.title || '', message.key || null, result.filename);
+  mp3State = {
+    status: 'downloading',
+    message: `Скачиваю MP3: ${filename}`,
+    filename,
+    downloadId: null,
+  };
+  try {
+    const downloadId = await chrome.downloads.download({
+      url: result.url,
+      filename,
+      saveAs: false,
+      conflictAction: 'uniquify',
+    });
+    if (mp3State.status === 'downloading') mp3State.downloadId = downloadId;
+    lastBroadcastJson = '';
+    broadcast(true);
+  } catch (error) {
+    setMp3State({
+      status: 'error',
+      message: `Не удалось начать скачивание: ${error?.message || 'ошибка загрузки'}`,
+    });
+  }
+}
+
+if (chrome.downloads && chrome.downloads.onChanged) {
+  chrome.downloads.onChanged.addListener((delta) => {
+    if (!mp3State.downloadId || delta.id !== mp3State.downloadId) return;
+    const state = delta.state?.current;
+    if (state === 'complete') {
+      mp3State = {
+        status: 'done',
+        message: `MP3 сохранён: ${mp3State.filename || 'файл в папке загрузок'}`,
+        filename: mp3State.filename || '',
+      };
+      lastBroadcastJson = '';
+      broadcast(true);
+    } else if (state === 'interrupted') {
+      setMp3State({
+        status: 'error',
+        message: describeDownloadInterruption(delta.error?.current),
+      });
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Popup ports
 // ---------------------------------------------------------------------------
 
@@ -1004,6 +1170,11 @@ chrome.runtime.onConnect.addListener((port) => {
       enqueue(() => startFlow(info.tabId));
     } else if (message.type === 'reset' && Number.isInteger(info.tabId)) {
       enqueue(() => resetFlow(info.tabId));
+    } else if (message.type === 'mp3-download') {
+      startMp3Download(message).catch((error) => {
+        console.error('[BeatKey] MP3 download failed:', error);
+        setMp3State({ status: 'error', message: 'Не удалось запустить скачивание MP3. Попробуйте ещё раз.' });
+      });
     }
   });
 
