@@ -2,8 +2,6 @@
 
 Расширение для Chrome и Edge (Manifest V3), которое определяет тональность звука, играющего во вкладке.
 
-В версии **1.1.0** в окне BeatKey появилась кнопка **«Скачать MP3»**: расширение копирует ссылку на видео YouTube и скачивает готовый MP3 через Y2Mate — без установки программ на компьютер.
-
 ![Интерфейс BeatKey 1.1.0: тональность E minor, Camelot 9A и кнопка «Скачать MP3»](docs/screenshot.png)
 
 [Скачать ZIP (v1.1.0)](https://github.com/rocksJS/beatkey/releases/download/v1.1.0/beatkey-1.1.0.zip)
