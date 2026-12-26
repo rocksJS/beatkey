@@ -2,6 +2,8 @@
 
 Расширение для Chrome и Edge (Manifest V3), которое определяет тональность звука, играющего во вкладке.
 
+![BeatKey на реальном YouTube](docs/screenshot.png)
+
 [Скачать ZIP](https://github.com/rocksJS/beatkey/releases/download/v1.1.0/beatkey-1.1.0.zip)
 
 ## Установка
