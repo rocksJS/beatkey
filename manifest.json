@@ -3,7 +3,7 @@
   "name": "BeatKey — тональность видео",
   "short_name": "BeatKey",
   "version": "1.0.0",
-  "description": "Тональность и Camelot-код бита, который играет в YouTube, в локальном файле или на сайте. Нажмите на иконку — BeatKey послушает вкладку и покажет ключ.",
+  "description": "Тональность и Camelot-код бита с YouTube, из файла или с сайта. Нажмите на иконку — BeatKey послушает вкладку и покажет ключ.",
   "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",
@@ -34,6 +34,5 @@
   },
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'"
-  },
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5t0AM3BRWwwZ9pAltHnOhg0s4judD37yJ/6eQLrgM4srS5HY1bYKtOvGJjLNN8iVa4nR1Ia2J5l2rzGWiTqoYsKgOOVsfXI4ggmm9Jivqc6bkitsLsah02Ru5wn7bh0EEml+OSTrCfuCG4zSYvD1TIf+JBTJghJmCHPO+289GCMXr8CRfBcjDPwRBJsFoSfK9iosTo5snQJuGmki1IHiZcqMvO06oBjEHbYryx97Wbj/kIiu0McqY1+bS1kCh2JKxH91+lkTVjEbGO06mFrGuNPeRqVK9rpRfYTN1CXtUckNppMOjmHH8WQBdbdS07RFaA59kruDlp+GZJ4+ZMD70wIDAQAB"
+  }
 }

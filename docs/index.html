@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BeatKey — тональность бита с YouTube</title>
+    <meta name="description" content="BeatKey — расширение для Chrome и Edge: определяет тональность и Camelot-код бита, который играет на YouTube, в локальном файле или на сайте. Локальный анализ, без загрузки файлов." />
+    <style>
+      :root { color-scheme: dark; --lime: #d7ff7a; --mint: #5eead4; --blue: #60a5fa; --violet: #a78bfa; --muted: #93a1b8; --line: rgba(255,255,255,.09); }
+      * { box-sizing: border-box; }
+      html { scroll-behavior: smooth; }
+      body { margin: 0; background: #080b11; color: #eef2f9; font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, Arial, sans-serif; line-height: 1.55; }
+      a { color: inherit; }
+      .wrap { max-width: 1120px; margin: 0 auto; padding: 0 22px; }
+      header { position: sticky; top: 0; z-index: 10; backdrop-filter: blur(14px); background: rgba(8,11,17,.78); border-bottom: 1px solid var(--line); }
+      header .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+      .brand { display: flex; align-items: center; gap: 11px; text-decoration: none; font-weight: 800; font-size: 19px; letter-spacing: .1px; }
+      .brand img { width: 34px; height: 34px; border-radius: 10px; }
+      nav { display: flex; align-items: center; gap: 20px; font-size: 14px; color: #aab6ca; }
+      nav a { text-decoration: none; }
+      nav a:hover { color: #fff; }
+      .hero { position: relative; overflow: hidden; padding: 70px 0 56px; background:
+          radial-gradient(620px 420px at 4% 0%, rgba(201,247,111,.15), transparent 62%),
+          radial-gradient(620px 480px at 96% 10%, rgba(94,234,212,.14), transparent 62%),
+          radial-gradient(600px 480px at 78% 100%, rgba(167,139,250,.14), transparent 66%); }
+      .hero .wrap { display: grid; grid-template-columns: 1.15fr .85fr; gap: 44px; align-items: center; }
+      .kicker { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: rgba(255,255,255,.04); color: #cdd8e8; font-size: 12.5px; font-weight: 650; }
+      .kicker i { width: 7px; height: 7px; border-radius: 50%; background: var(--lime); box-shadow: 0 0 10px rgba(201,247,111,.8); }
+      h1 { margin: 20px 0 0; font-size: clamp(36px, 5.4vw, 62px); font-weight: 800; line-height: 1.04; letter-spacing: -1.6px; }
+      .grad { background: linear-gradient(90deg, var(--lime), var(--mint) 55%, var(--blue)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+      .lead { margin: 20px 0 0; color: #a7b4c8; font-size: 18px; max-width: 600px; }
+      .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+      .btn { display: inline-flex; align-items: center; justify-content: center; gap: 9px; height: 48px; padding: 0 22px; border-radius: 14px; text-decoration: none; font-weight: 750; font-size: 15.5px; transition: transform .12s, filter .15s, background .15s; }
+      .btn:active { transform: translateY(1px); }
+      .btn-primary { color: #0a0d13; background: linear-gradient(135deg, var(--lime), var(--mint)); box-shadow: 0 16px 34px -14px rgba(94,234,212,.55); }
+      .btn-primary:hover { filter: brightness(1.06); }
+      .btn-ghost { color: #e7edf6; border: 1px solid var(--line); background: rgba(255,255,255,.04); }
+      .btn-ghost:hover { background: rgba(255,255,255,.08); }
+      .note { margin-top: 14px; color: #7f8da4; font-size: 13px; }
+      .phone { justify-self: center; width: 392px; max-width: 100%; border-radius: 24px; overflow: hidden; border: 1px solid rgba(255,255,255,.12); background: #0b0e14; box-shadow: 0 40px 70px -30px rgba(0,0,0,.9), 0 0 60px rgba(94,234,212,.12); }
+      .phone img { display: block; width: 100%; height: auto; }
+      section { padding: 58px 0; }
+      section + section { border-top: 1px solid rgba(255,255,255,.06); }
+      h2 { margin: 0 0 8px; font-size: clamp(26px, 3.4vw, 36px); letter-spacing: -.6px; line-height: 1.12; }
+      .sub { color: var(--muted); margin: 0 0 28px; font-size: 16.5px; max-width: 680px; }
+      .grid { display: grid; gap: 16px; }
+      .g3 { grid-template-columns: repeat(3, 1fr); }
+      .g4 { grid-template-columns: repeat(4, 1fr); }
+      .card { padding: 22px; border-radius: 20px; border: 1px solid var(--line); background: linear-gradient(165deg, rgba(22,28,41,.86), rgba(12,16,24,.9)); }
+      .card h3 { margin: 0 0 8px; font-size: 17px; display: flex; align-items: center; gap: 9px; }
+      .card h3 i { width: 9px; height: 9px; border-radius: 50%; background: var(--lime); box-shadow: 0 0 10px rgba(201,247,111,.7); flex: none; }
+      .card p { margin: 0; color: #9eabc0; font-size: 14.5px; }
+      .steps { counter-reset: s; }
+      .step { position: relative; padding-left: 54px; }
+      .step::before { counter-increment: s; content: counter(s); position: absolute; left: 0; top: 0; width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center; font-weight: 800; color: #0a0d13; background: linear-gradient(135deg, var(--lime), var(--mint)); }
+      .step h3 { margin: 6px 0 6px; font-size: 17px; }
+      .step p { margin: 0; color: #9eabc0; font-size: 14.5px; }
+      code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px; background: rgba(255,255,255,.07); padding: 1px 6px; border-radius: 5px; color: #d7e0ee; }
+      .banner { display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap; padding: 28px 30px; border-radius: 24px; border: 1px solid rgba(201,247,111,.22); background: linear-gradient(135deg, rgba(201,247,111,.1), rgba(94,234,212,.05)); }
+      .banner h2 { margin: 0; font-size: 26px; }
+      .banner p { margin: 6px 0 0; color: #b5c2d4; max-width: 620px; }
+      footer { padding: 34px 0 46px; border-top: 1px solid rgba(255,255,255,.06); color: #7f8da4; font-size: 13.5px; }
+      footer .wrap { display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+      footer a { color: #a9b7cc; text-decoration: none; margin-right: 16px; }
+      footer a:hover { color: #fff; }
+      .imgs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 26px; }
+      .imgs img { width: 100%; height: auto; border-radius: 16px; border: 1px solid var(--line); display: block; }
+      @media (max-width: 900px) { .hero .wrap { grid-template-columns: 1fr; } .g4 { grid-template-columns: repeat(2, 1fr); } .g3 { grid-template-columns: 1fr; } .imgs { grid-template-columns: 1fr; } nav { display: none; } }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap">
+        <a class="brand" href="#top"><img src="icon-128.png" alt="" />BeatKey</a>
+        <nav>
+          <a href="#features">Возможности</a>
+          <a href="#install">Установка</a>
+          <a href="#privacy">Приватность</a>
+          <a href="https://github.com/rocksJS/beatkey" rel="noopener">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top">
+      <div class="hero">
+        <div class="wrap">
+          <div>
+            <span class="kicker"><i></i>Расширение для Chrome и Edge · бесплатно</span>
+            <h1>Тональность бита с YouTube <span class="grad">за пару секунд</span></h1>
+            <p class="lead">BeatKey слушает звук активной вкладки и показывает тональность, Camelot-код, уверенность и строй записи. Звук обрабатывается локально в браузере — без загрузки файлов, аккаунтов и телеметрии.</p>
+            <div class="actions">
+              <!-- STORE_LINKS_START: после одобрения заменить на ссылки магазинов -->
+              <a class="btn btn-primary" href="download/beatkey-1.0.0.zip" download>Скачать BeatKey 1.0.0 (ZIP)</a>
+              <a class="btn btn-ghost" href="https://github.com/rocksJS/beatkey" rel="noopener">Исходный код на GitHub</a>
+              <!-- STORE_LINKS_END -->
+            </div>
+            <p class="note">Скоро в Chrome Web Store и Microsoft Edge Add-ons. ZIP устанавливается вручную за минуту — инструкция ниже.</p>
+          </div>
+          <div class="phone"><img src="screenshot.png" alt="Окно BeatKey: тональность C minor, код Camelot 5A, уверенность 83%, спектр нот и похожие тональности" /></div>
+        </div>
+      </div>
+
+      <section id="features">
+        <div class="wrap">
+          <h2>Что умеет BeatKey</h2>
+          <p class="sub">Всё, чтобы быстро понять ключ незнакомого бита и подобрать совместимые ноты или сэмплы.</p>
+          <div class="grid g4">
+            <div class="card"><h3><i></i>Тональность и Camelot</h3><p>Крупный ключ (например, E minor), русское название и код Camelot (9A) для сведения и подбора совместимых треков.</p></div>
+            <div class="card"><h3><i style="background:var(--mint)"></i>Уверенность и альтернативы</h3><p>Видно, насколько оценка надёжна, и две ближайшие тональности — например, относительный мажор или субдоминанта.</p></div>
+            <div class="card"><h3><i style="background:var(--blue)"></i>Спектр нот и строй A4</h3><p>Какие из 12 нот звучат сильнее всего. Записи, настроенные не на 440 Гц, учитываются автоматически.</p></div>
+            <div class="card"><h3><i style="background:var(--violet)"></i>YouTube, файлы, сайты</h3><p>Обычные видео, Shorts, YouTube Music, локальные аудио- и видеофайлы, открытые в браузере, и любые сайты с музыкой.</p></div>
+          </div>
+          <div class="imgs">
+            <img src="store/screenshot-1-hero.png" alt="" loading="lazy" />
+            <img src="store/screenshot-2-steps.png" alt="" loading="lazy" />
+            <img src="store/screenshot-3-features.png" alt="" loading="lazy" />
+          </div>
+        </div>
+      </section>
+
+      <section id="install">
+        <div class="wrap">
+          <h2>Как установить вручную</h2>
+          <p class="sub">Пока расширение не опубликовано в магазинах, его можно загрузить как распакованное. Это разовая установка.</p>
+          <div class="grid g3">
+            <div class="step"><h3>Скачайте и распакуйте ZIP</h3><p>Нажмите «Скачать BeatKey 1.0.0 (ZIP)» и полностью распакуйте архив в любую папку. Внутри должен лежать <code>manifest.json</code>.</p></div>
+            <div class="step"><h3>Откройте страницу расширений</h3><p>Введите в адресной строке <code>chrome://extensions</code> (в Edge — <code>edge://extensions</code>) и включите «Режим разработчика».</p></div>
+            <div class="step"><h3>Загрузите расширение</h3><p>Нажмите «Загрузить распакованное расширение» и выберите распакованную папку. Закрепите иконку BeatKey на панели инструментов.</p></div>
+          </div>
+          <div class="banner" style="margin-top:26px">
+            <div>
+              <h2>Готово — откройте бит и нажмите на иконку</h2>
+              <p>Первая оценка появится через 1–2 секунды, устойчивый результат — через 5–10 секунд. Для локальных файлов один раз включите «Разрешить доступ к файлам» в карточке BeatKey на странице расширений.</p>
+            </div>
+            <a class="btn btn-ghost" href="demo/e-minor-test-beat.mp3">Послушать демо-бит (E minor, 9A)</a>
+          </div>
+        </div>
+      </section>
+
+      <section id="privacy">
+        <div class="wrap">
+          <h2>Звук не покидает ваш браузер</h2>
+          <p class="sub">BeatKey не имеет доступа к сети: нет серверов, аккаунтов, аналитики и удалённого кода. Доступ выдаётся только на активную вкладку в момент нажатия на иконку. Захват останавливается при закрытии окна BeatKey.</p>
+          <div class="grid g3">
+            <div class="card"><h3><i></i>0 запросов</h3><p>Расширение не отправляет данные наружу: аудио и результаты анализа остаются на устройстве.</p></div>
+            <div class="card"><h3><i style="background:var(--mint)"></i>Минимум разрешений</h3><p>Только активная вкладка, захват её звука, скрытый аудио-документ, чтение состояния плеера и локальное хранилище.</p></div>
+            <div class="card"><h3><i style="background:var(--violet)"></i>Прозрачно</h3><p>Исходный код открыт на GitHub. <a href="privacy.html" style="color:#a6f0df">Политика конфиденциальности</a> описывает, что хранится локально.</p></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap">
+        <div>© 2026 BeatKey · <a href="https://github.com/rocksJS/beatkey/blob/main/LICENSE" rel="noopener">MIT License</a></div>
+        <div>
+          <a href="privacy.html">Конфиденциальность</a>
+          <a href="https://github.com/rocksJS/beatkey" rel="noopener">GitHub</a>
+          <a href="https://github.com/rocksJS/beatkey/issues" rel="noopener">Поддержка</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

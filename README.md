@@ -6,6 +6,10 @@
 
 ![BeatKey на реальном YouTube](docs/screenshot.png)
 
+Страница расширения: <https://rocksjs.github.io/beatkey/> · [Политика конфиденциальности](https://rocksjs.github.io/beatkey/privacy.html) · [Скачать ZIP](docs/download/beatkey-1.0.0.zip)
+
+Материалы для публикации в Chrome Web Store: [`store/listing.md`](store/listing.md).
+
 ## Установка
 
 Расширение не требует сборки и зависимостей: папка проекта (в которой лежат этот README и `manifest.json`) — уже готовое распакованное расширение.
