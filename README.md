@@ -1,24 +1,10 @@
 # BeatKey — тональность бита из вкладки
 
 Расширение для Chrome и Edge (Manifest V3), которое определяет тональность звука, играющего во вкладке.
-Открыли бит на YouTube или локальный файл прямо в браузере → нажали на иконку BeatKey → через несколько секунд
-видите тональность, код Camelot, уверенность, альтернативные варианты и настройку (A4).
 
-![BeatKey на реальном YouTube](docs/screenshot.png)
-
-Страница расширения: <https://rocksjs.github.io/beatkey/> · [Политика конфиденциальности](https://rocksjs.github.io/beatkey/privacy.html) · [Скачать ZIP](docs/download/beatkey-1.0.0.zip)
-
-Материалы для публикации в Chrome Web Store: [`store/listing.md`](store/listing.md).
+[Скачать ZIP](https://github.com/rocksJS/beatkey/releases/download/v1.1.0/beatkey-1.1.0.zip)
 
 ## Установка
-
-Расширение не требует сборки и зависимостей: папка проекта (в которой лежат этот README и `manifest.json`) — уже готовое распакованное расширение.
-
-```bash
-git clone https://github.com/rocksJS/beatkey.git
-```
-
-Можно и просто скачать репозиторий как ZIP и распаковать.
 
 1. Откройте `chrome://extensions` (в Edge — `edge://extensions`).
 2. Включите **Режим разработчика**.
