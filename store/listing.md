@@ -154,10 +154,10 @@ Stores analysis results locally: chrome.storage.session keeps per-video results 
 
 ### Data usage
 
-- Extension does **not** collect or transmit any of the listed user data categories (personally identifiable information, health, financial, authentication, personal communications, location, web history, user activity, website content). Select **none**.
-- The extension does not sell or transfer user data to third parties, does not use or transfer data for purposes unrelated to its single purpose, and does not use or transfer data to determine creditworthiness or for lending purposes.
+- Chrome Web Store requires disclosing user-data handling even when it happens locally on the device. BeatKey processes the active tab's audio, playback state and page title/URL locally, so select **Website content** («Содержимое сайтов») only. Do not select any other category: no personal data, health, financial, authentication, personal communications, location, web history, or user activity data is collected; nothing is transmitted off the device.
+- The extension does not sell or transfer user data to third parties, does not use or transfer data for purposes unrelated to its single purpose, and does not use or transfer data to determine creditworthiness or for lending purposes. Tick all three Limited Use certifications.
 - Remote code: **No, I am not using remote code.** All code is bundled in the package.
-- Privacy policy URL: `https://rocksjs.github.io/beatkey/privacy.html`
+- Privacy policy URL: `https://rocksjs.github.io/beatkey/privacy.html` (includes the Limited Use disclosure).
 
 ### Test instructions
 
@@ -182,7 +182,7 @@ Not required: no login or special setup is needed. Reviewer steps:
 1. [ ] Developer Dashboard → **Account**: заполнить Publisher name, подтвердить контактный e-mail.
 2. [ ] **Items → Add new item** → загрузить `beatkey-1.0.0.zip`.
 3. [ ] **Store listing**: вставить описание, выбрать категорию Tools, язык Russian, загрузить 3 скриншота, иконку 128×128, small promo tile (и marquee при желании), указать Homepage URL и Support URL.
-4. [ ] **Privacy practices**: вставить Single purpose, обоснования для 5 разрешений, отметить отсутствие сбора данных, вставить Privacy policy URL.
+4. [ ] **Privacy practices**: вставить Single purpose, обоснования для 5 разрешений, отметить «Содержимое сайтов» (Website content — локальная обработка звука и заголовка/адреса вкладки), три галочки Limited Use, вставить Privacy policy URL.
 5. [ ] **Distribution**: Public, все регионы, бесплатно.
 6. [ ] **Submit for review**.
 7. [ ] После одобрения: скопировать ссылку на страницу в Chrome Web Store и заменить блок `STORE_LINKS_START`…`STORE_LINKS_END` в `docs/index.html` на кнопку установки из магазина.

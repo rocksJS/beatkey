@@ -75,6 +75,9 @@
       <h2>Передача данных третьим лицам</h2>
       <p>BeatKey не продаёт, не передаёт и не раскрывает пользовательские данные третьим лицам. В версии 1.0.x передача данных отсутствует как таковая. Если в будущих версиях появится активация платной лицензии по сети, эта политика будет обновлена до её выпуска, и в ней будет явно указано, какие данные передаются (например, лицензионный ключ, случайный идентификатор установки и версия расширения) и зачем.</p>
 
+      <h2>Ограниченное использование (Limited Use)</h2>
+      <p>Использование BeatKey информации, полученной от пользователей, соответствует Chrome Web Store User Data Policy, включая требования Limited Use. Звук активной вкладки, состояние плеера, название и адрес активной страницы обрабатываются исключительно для единственной цели расширения — определения и отображения тональности; они не продаются и не передаются третьим лицам, не используются для персонализированной рекламы, определения платёжеспособности или целей, не связанных с основными функциями BeatKey. Обработка и хранение выполняются локально на устройстве пользователя.</p>
+
       <h2>Дети</h2>
       <p>Расширение не предназначено для детей младше 13 лет и не собирает персональные данные.</p>
 
@@ -93,6 +96,7 @@
         <p>The extension reads the active tab's title/address and playback state (playing, paused, muted, ad playing) to show hints and pause analysis during ads. It stores the analysis result for the current browser session in <code>chrome.storage.session</code> and the single last fully verified result (key, confidence, chroma, tuning, page title/URL, timestamp) in <code>chrome.storage.local</code>, so it can be shown when no sound is available. This data never leaves your device and is removed when you uninstall the extension or clear its data.</p>
         <p>Permissions: <code>activeTab</code> (access the active tab only after you click the icon), <code>tabCapture</code> (capture tab audio for local analysis), <code>offscreen</code> (run Web Audio in a hidden document), <code>scripting</code> (read player state), <code>storage</code> (store results locally). No host permissions are requested. If you enable "Allow access to file URLs" for BeatKey, the extension can read player state on <code>file://</code> pages you open; files are not uploaded.</p>
         <p>No data is sold, transferred or disclosed to third parties. If a future version adds online license activation, this policy will be updated before release and will state exactly what is transmitted (e.g. license key, random installation ID, extension version) and why.</p>
+        <p><b>Limited Use:</b> BeatKey's use of information received from users complies with the Chrome Web Store User Data Policy, including the Limited Use requirements. Tab audio, player state, and the active page title/URL are used solely to provide the extension's single purpose (detecting and displaying the musical key) and are not sold, transferred to third parties, used for personalized advertising, creditworthiness, or purposes unrelated to BeatKey's core functionality.</p>
         <p>Contact: <a href="https://github.com/rocksJS/beatkey/issues">github.com/rocksJS/beatkey/issues</a>.</p>
       </div>
 
