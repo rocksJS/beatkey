@@ -141,26 +141,11 @@
 
       <section class="panel mp3-settings" id="mp3Settings" hidden>
         <div class="panel-head">
-          <span class="panel-title">MP3-сервис</span>
-          <span class="panel-hint">cobalt-совместимый API</span>
+          <span class="panel-title">MP3 через Y2Mate</span>
+          <span class="panel-hint">без установки программ</span>
         </div>
-        <label class="mp3-field">
-          <span>Адрес сервиса</span>
-          <input type="url" id="mp3Endpoint" placeholder="http://127.0.0.1:8787/" spellcheck="false" autocomplete="off" />
-        </label>
-        <div class="mp3-row">
-          <label class="mp3-field mp3-field-bitrate">
-            <span>Битрейт</span>
-            <select id="mp3Bitrate">
-              <option value="320">320 кбит/с</option>
-              <option value="256">256 кбит/с</option>
-              <option value="192">192 кбит/с</option>
-              <option value="128">128 кбит/с</option>
-            </select>
-          </label>
-          <button class="mp3-save-btn" id="mp3SaveBtn" type="button">Сохранить</button>
-        </div>
-        <p class="mp3-note">Ссылка на видео отправляется в указанный сервис. На анализ тональности это не влияет.</p>
+        <p class="mp3-note">Кнопка «Скачать MP3» копирует ссылку на видео и отправляет её сервису Y2Mate (y2-mate.sc). Готовый MP3 сохраняется в «Загрузки». Ссылка на видео передаётся стороннему сервису; на анализ тональности это не влияет.</p>
+        <button class="mp3-save-btn" id="mp3OpenSiteBtn" type="button">Открыть Y2Mate вручную</button>
         <p class="mp3-hint" id="mp3SettingsHint" hidden></p>
       </section>
 

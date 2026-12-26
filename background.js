@@ -9,15 +9,18 @@
  */
 
 import {
-  MP3_CONFIG_KEY,
-  DEFAULT_MP3_CONFIG,
-  normalizeEndpoint,
-  originPatternFor,
-  isLocalEndpoint,
-  buildAudioRequest,
-  buildMp3Filename,
-  interpretServiceResponse,
+  Y2MATE_HOME,
+  extractYouTubeId,
+  parseY2MateToken,
+  buildY2MateInitUrl,
+  buildY2MateConvertUrl,
+  buildY2MateProgressUrl,
+  buildY2MateFinalUrl,
+  interpretY2MateResponse,
+  describeHttpError,
   describeNetworkError,
+  progressMessage,
+  buildMp3Filename,
 } from './mp3-service.js';
 
 const OFFSCREEN_PATH = 'offscreen.html';
@@ -45,7 +48,7 @@ let opChain = null;
 let lastVerified = null;
 /** State of the "Download MP3" feature, shared with every popup. */
 let mp3State = { status: 'idle' };
-const MP3_REQUEST_TIMEOUT_MS = 90000;
+const MP3_REQUEST_TIMEOUT_MS = 150000;
 
 const lastVerifiedLoaded = chrome.storage.local
   .get(LAST_VERIFIED_KEY)
@@ -999,16 +1002,39 @@ async function resetFlow(tabId) {
 }
 
 // ---------------------------------------------------------------------------
-// MP3 download through a cobalt-compatible service
+// MP3 download through Y2Mate (y2-mate.sc) — nothing to install locally
 // ---------------------------------------------------------------------------
 
-async function loadMp3Config() {
+const Y2MATE_POLL_MS = 2500;
+const Y2MATE_MAX_POLLS = 50; // ~2 minutes
+
+class Mp3UserError extends Error {}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function mp3ErrorText(message) {
+  return `${message} Если не получится, откройте Y2Mate вручную: шестерёнка → «Открыть Y2Mate вручную».`;
+}
+
+async function fetchY2MateJson(url, headers, signal) {
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json', ...headers },
+    signal,
+    cache: 'no-store',
+    credentials: 'omit',
+  });
+  const text = await response.text();
+  let data = null;
   try {
-    const stored = await chrome.storage.local.get(MP3_CONFIG_KEY);
-    return { ...DEFAULT_MP3_CONFIG, ...(stored?.[MP3_CONFIG_KEY] || {}) };
+    data = JSON.parse(text);
   } catch {
-    return { ...DEFAULT_MP3_CONFIG };
+    data = null;
   }
+  const hasServiceError = data && typeof data === 'object' && Number(data.error) > 0;
+  if (!response.ok && !hasServiceError) throw new Mp3UserError(describeHttpError(response.status));
+  return data;
 }
 
 function setMp3State(next) {
@@ -1037,20 +1063,8 @@ function describeDownloadInterruption(reason) {
 async function startMp3Download(message) {
   if (mp3State.status === 'requesting' || mp3State.status === 'downloading') return;
 
-  const videoUrl = String(message.url || '');
-  const config = await loadMp3Config();
-  const endpoint = normalizeEndpoint(message.endpoint || config.endpoint);
-  const bitrate = String(message.bitrate || config.bitrate || DEFAULT_MP3_CONFIG.bitrate);
-
-  if (!endpoint) {
-    setMp3State({ status: 'error', message: 'Не указан адрес MP3-сервиса. Откройте настройки (шестерёнка) и укажите сервер.' });
-    return;
-  }
-
-  let body;
-  try {
-    body = buildAudioRequest(videoUrl, bitrate);
-  } catch {
+  const videoId = extractYouTubeId(message.url || '');
+  if (!videoId) {
     setMp3State({
       status: 'error',
       message: 'Эта кнопка работает только на YouTube: откройте видео и нажмите «Скачать MP3» ещё раз.',
@@ -1058,78 +1072,116 @@ async function startMp3Download(message) {
     return;
   }
 
-  // Remote instances require a runtime host permission (requested by the popup
-  // on the user's click). Local services are covered by host_permissions.
-  if (!isLocalEndpoint(endpoint)) {
-    let granted = false;
-    try {
-      granted = await chrome.permissions.contains({ origins: [originPatternFor(endpoint)] });
-    } catch {
-      granted = false;
+  setMp3State({ status: 'requesting', message: 'Ссылка скопирована. Отправляю её в Y2Mate…' });
+
+  const controller = new AbortController();
+  const overall = setTimeout(() => controller.abort(), MP3_REQUEST_TIMEOUT_MS);
+  const signal = controller.signal;
+
+  try {
+    // 1. Home page -> short-lived init token.
+    const home = await fetch(Y2MATE_HOME, {
+      headers: { Accept: 'text/html' },
+      signal,
+      cache: 'no-store',
+      credentials: 'omit',
+    });
+    if (!home.ok) throw new Mp3UserError(describeHttpError(home.status));
+    const token = parseY2MateToken(await home.text());
+    if (!token) throw new Mp3UserError('Y2Mate изменил формат страницы. Попробуйте ещё раз позже.');
+
+    // 2. Init -> signed convert URL.
+    const initData = await fetchY2MateJson(
+      buildY2MateInitUrl(),
+      { 'X-Init-Token': `${token.signature},${token.expires}` },
+      signal,
+    );
+    const init = interpretY2MateResponse(initData, 'init');
+    if (!init.ok) throw new Mp3UserError(init.message);
+
+    // 3. Convert hops -> progress + download URLs.
+    let convertUrl = init.convertUrl;
+    let conversion = null;
+    let serviceTitle = '';
+    for (let hop = 0; hop < 5; hop += 1) {
+      const convertData = await fetchY2MateJson(buildY2MateConvertUrl(convertUrl, videoId), {}, signal);
+      const step = interpretY2MateResponse(convertData, 'convert');
+      if (!step.ok) throw new Mp3UserError(step.message);
+      if (step.redirectUrl) {
+        convertUrl = step.redirectUrl;
+        continue;
+      }
+      conversion = step;
+      serviceTitle = step.title || '';
+      break;
     }
-    if (!granted) {
+    if (!conversion) throw new Mp3UserError('Y2Mate слишком долго перенаправляет запрос. Попробуйте ещё раз.');
+
+    // 4. Poll conversion progress until Y2Mate reports progress == 3.
+    let lastProgress = -1;
+    let title = serviceTitle;
+    for (let i = 0; i < Y2MATE_MAX_POLLS; i += 1) {
+      const progressData = await fetchY2MateJson(buildY2MateProgressUrl(conversion.progressUrl), {}, signal);
+      const step = interpretY2MateResponse(progressData, 'progress');
+      if (!step.ok) throw new Mp3UserError(step.message);
+      if (step.title) title = step.title;
+      if (step.progress !== lastProgress) {
+        lastProgress = step.progress;
+        setMp3State({ status: 'requesting', message: progressMessage(step.progress) });
+      }
+      if (step.progress >= 3) break;
+      if (i === Y2MATE_MAX_POLLS - 1) throw new Mp3UserError('Y2Mate не успел сконвертировать видео. Попробуйте ещё раз.');
+      await delay(Y2MATE_POLL_MS);
+    }
+
+    // 5. Hand the finished MP3 link to Chrome's download manager.
+    const finalUrl = buildY2MateFinalUrl(conversion.downloadUrl, videoId);
+    if (!finalUrl) throw new Mp3UserError('Y2Mate не выдал ссылку на скачивание.');
+    const filename = buildMp3Filename(message.title || title || '', message.key || null, 'BeatKey.mp3');
+    mp3State = {
+      status: 'downloading',
+      message: `Скачиваю MP3: ${filename}`,
+      filename,
+      downloadId: null,
+    };
+    lastBroadcastJson = '';
+    broadcast(true);
+
+    let downloadId;
+    try {
+      downloadId = await chrome.downloads.download({
+        url: finalUrl,
+        filename,
+        saveAs: false,
+        conflictAction: 'uniquify',
+      });
+    } catch (error) {
       setMp3State({
         status: 'error',
-        message: 'Нужно разрешить расширению доступ к домену сервиса. Нажмите «Скачать MP3» ещё раз и подтвердите запрос.',
+        message: `Не удалось начать скачивание: ${error?.message || 'ошибка загрузки'}.`,
       });
       return;
     }
-  }
-
-  setMp3State({ status: 'requesting', message: 'Ссылка скопирована. Отправляю её в сервис…' });
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), MP3_REQUEST_TIMEOUT_MS);
-  let result;
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-      cache: 'no-store',
-    });
-    const data = await response.json().catch(() => null);
-    result = interpretServiceResponse(data, response.status);
-  } catch (error) {
-    result = { ok: false, code: 'network', message: describeNetworkError(error) };
-  } finally {
-    clearTimeout(timeout);
-  }
-
-  if (!result.ok) {
-    setMp3State({ status: 'error', message: result.message });
-    return;
-  }
-
-  const filename = buildMp3Filename(message.title || '', message.key || null, result.filename);
-  mp3State = {
-    status: 'downloading',
-    message: `Скачиваю MP3: ${filename}`,
-    filename,
-    downloadId: null,
-  };
-  try {
-    const downloadId = await chrome.downloads.download({
-      url: result.url,
-      filename,
-      saveAs: false,
-      conflictAction: 'uniquify',
-    });
     if (mp3State.status === 'downloading') mp3State.downloadId = downloadId;
     lastBroadcastJson = '';
     broadcast(true);
   } catch (error) {
-    setMp3State({
-      status: 'error',
-      message: `Не удалось начать скачивание: ${error?.message || 'ошибка загрузки'}`,
-    });
+    const base = error instanceof Mp3UserError ? error.message : describeNetworkError(error);
+    setMp3State({ status: 'error', message: mp3ErrorText(base) });
+  } finally {
+    clearTimeout(overall);
   }
 }
 
 if (chrome.downloads && chrome.downloads.onChanged) {
   chrome.downloads.onChanged.addListener((delta) => {
     if (!mp3State.downloadId || delta.id !== mp3State.downloadId) return;
+    // chrome.downloads may pick the server's Content-Disposition filename;
+    // keep the reported name in sync with the real file.
+    if (delta.filename?.current && mp3State.status === 'downloading') {
+      const base = String(delta.filename.current).split(/[\\/]/).pop();
+      if (base) mp3State.filename = base;
+    }
     const state = delta.state?.current;
     if (state === 'complete') {
       mp3State = {

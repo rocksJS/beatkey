@@ -11,16 +11,22 @@
     "tabCapture",
     "offscreen",
     "storage",
-    "downloads"
+    "downloads",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
-    "http://127.0.0.1/*",
-    "http://localhost/*"
+    "https://y2-mate.sc/*",
+    "https://*.etacloud.org/*"
   ],
-  "optional_host_permissions": [
-    "https://*/*",
-    "http://*/*"
-  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "y2mate_headers",
+        "enabled": true,
+        "path": "rules/y2mate-headers.json"
+      }
+    ]
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"

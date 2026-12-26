@@ -1,73 +1,24 @@
 /*
- * BeatKey MP3 service client helpers.
+ * BeatKey MP3 download helpers (Y2Mate-backed).
  *
- * Pure functions shared by the service worker and the test-suite.
+ * The extension talks to the public Y2Mate converter (https://y2-mate.sc/):
+ *   1. fetch the home page and read its short-lived init token;
+ *   2. POST-less init request -> signed convert URL;
+ *   3. follow redirect hops -> progress + download URLs;
+ *   4. poll the progress URL until progress == 3;
+ *   5. hand the final MP3 URL to chrome.downloads.
  *
- * The extension talks to a cobalt-compatible JSON API:
- *
- *   POST <endpoint>
- *   Accept: application/json
- *   Content-Type: application/json
- *   { "url": "https://www.youtube.com/watch?v=...",
- *     "downloadMode": "audio", "audioFormat": "mp3", "audioBitrate": "320" }
- *
- * Response: { "status": "tunnel" | "redirect", "url": "...", "filename": "..." }
- *         | { "status": "error", "error": { "code": "..." } }
- *
- * The same contract is implemented by the bundled reference server
- * (tools/mp3-service.mjs), which wraps yt-dlp + ffmpeg locally.
+ * Pure functions live here so both the service worker and the test-suite can
+ * use them. Only YouTube watch/shorts/live/music links are supported.
  */
 
-export const MP3_CONFIG_KEY = 'beatkey.mp3Config';
-export const DEFAULT_MP3_CONFIG = Object.freeze({
-  endpoint: 'http://127.0.0.1:8787/',
-  bitrate: '320',
-});
-export const MP3_BITRATES = ['320', '256', '192', '128'];
-export const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-
-/** Validates and normalises a service endpoint. Returns '' when invalid. */
-export function normalizeEndpoint(raw) {
-  const value = String(raw || '').trim();
-  if (!value) return '';
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
-    if (!url.hostname) return '';
-    // Keep any path prefix the user configured (e.g. https://host/cobalt/).
-    url.hash = '';
-    let href = url.href;
-    if (url.pathname === '' || url.pathname === '/') {
-      if (!href.endsWith('/')) href += '/';
-    }
-    return href;
-  } catch {
-    return '';
-  }
-}
-
-/** Chrome match pattern for the endpoint's origin (ports are not part of patterns). */
-export function originPatternFor(endpoint) {
-  try {
-    const url = new URL(endpoint);
-    return `${url.protocol}//${url.hostname}/*`;
-  } catch {
-    return '';
-  }
-}
-
-export function isLocalEndpoint(endpoint) {
-  try {
-    const url = new URL(endpoint);
-    return LOCAL_HOSTS.has(url.hostname);
-  } catch {
-    return false;
-  }
-}
+export const Y2MATE_HOME = 'https://y2-mate.sc/';
+export const Y2MATE_INIT = 'https://eta.etacloud.org/api/v1/init';
+export const Y2MATE_TAB_PREFIX = 'https://y2mate.gs/#';
 
 /**
  * Only YouTube watch/shorts/live/music links are supported. Returns a
- * normalised https URL or '' when the link is not a YouTube video.
+ * canonical https watch URL or '' when the link is not a YouTube video.
  */
 export function normalizeYouTubeUrl(raw) {
   let url;
@@ -102,19 +53,31 @@ export function isYouTubeUrl(raw) {
   return normalizeYouTubeUrl(raw) !== '';
 }
 
-/** Request body for cobalt-compatible APIs (cobalt v10+ schema). */
-export function buildAudioRequest(videoUrl, bitrate) {
-  const normalized = normalizeYouTubeUrl(videoUrl);
-  if (!normalized) throw new Error('Not a YouTube video URL');
-  const rate = String(bitrate || DEFAULT_MP3_CONFIG.bitrate);
-  return {
-    url: normalized,
-    downloadMode: 'audio',
-    audioFormat: 'mp3',
-    audioBitrate: MP3_BITRATES.includes(rate) ? rate : DEFAULT_MP3_CONFIG.bitrate,
-    filenameStyle: 'basic',
-  };
+/** Extracts the 11-character video id from any supported YouTube URL. */
+export function extractYouTubeId(raw) {
+  const normalized = normalizeYouTubeUrl(raw);
+  if (!normalized) return '';
+  try {
+    return new URL(normalized).searchParams.get('v') || '';
+  } catch {
+    return '';
+  }
 }
+
+/** Canonical bookmarklet-style link that opens Y2Mate with the video prefilled. */
+export function y2mateTabUrl(videoId) {
+  return isValidVideoId(videoId) ? `${Y2MATE_TAB_PREFIX}${videoId}/mp3` : '';
+}
+
+/** Builds the fallback link from any YouTube URL (watch, youtu.be, shorts...). */
+export function y2mateTabUrlForVideo(rawUrl) {
+  const id = extractYouTubeId(rawUrl);
+  return id ? y2mateTabUrl(id) : '';
+}
+
+// ---------------------------------------------------------------------------
+// Filenames
+// ---------------------------------------------------------------------------
 
 const INVALID_FILENAME_CHARS = /[<>:"/\\|?*\u0000-\u001f\u007f]/g;
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
@@ -146,91 +109,126 @@ export function buildMp3Filename(title, key, serviceFilename) {
   return sanitizeFilename(`${base}${suffix}`);
 }
 
+// ---------------------------------------------------------------------------
+// Y2Mate protocol
+// ---------------------------------------------------------------------------
+
+/** Reads `var token={"signature":"…","expires":…};` from the Y2Mate home page. */
+export function parseY2MateToken(html) {
+  const match = /var\s+token\s*=\s*(\{[^}]*\})\s*;?/.exec(String(html || ''));
+  if (!match) return null;
+  try {
+    const token = JSON.parse(match[1]);
+    if (typeof token?.signature !== 'string' || !token.signature) return null;
+    if (!Number.isFinite(Number(token?.expires))) return null;
+    return { signature: token.signature, expires: Number(token.expires) };
+  } catch {
+    return null;
+  }
+}
+
+export function buildY2MateInitUrl(timestamp = Date.now()) {
+  return `${Y2MATE_INIT}?_=${timestamp}`;
+}
+
+function appendQuery(url, query) {
+  return `${url}${url.includes('?') ? '&' : '?'}${query}`;
+}
+
+export function buildY2MateConvertUrl(convertUrl, videoId, timestamp = Date.now()) {
+  if (!convertUrl || !isValidVideoId(videoId)) return '';
+  return appendQuery(String(convertUrl), `v=${videoId}&f=mp3&_=${timestamp}`);
+}
+
+export function buildY2MateProgressUrl(progressUrl, timestamp = Date.now()) {
+  if (!progressUrl) return '';
+  return appendQuery(String(progressUrl), `_=${timestamp}`);
+}
+
+export function buildY2MateFinalUrl(downloadUrl, videoId) {
+  if (!downloadUrl || !isValidVideoId(videoId)) return '';
+  return appendQuery(String(downloadUrl), `v=${videoId}&f=mp3&r=y2-mate.sc`);
+}
+
+const isHttpUrl = (value) => typeof value === 'string' && /^https?:\/\//i.test(value);
+
 /**
- * Interprets a cobalt-compatible JSON response.
- * @returns {{ok: true, url: string, filename: string} | {ok: false, code: string, message: string}}
+ * Validates one step of the Y2Mate protocol.
+ * @param {any} data parsed JSON response
+ * @param {'init'|'convert'|'progress'} stage
  */
-export function interpretServiceResponse(data, httpStatus = 200) {
-  if (httpStatus === 401 || httpStatus === 403) {
-    return {
-      ok: false,
-      code: 'auth',
-      message: 'Сервис требует авторизацию или проверку капчей. Укажите другой инстанс в настройках.',
-    };
-  }
-  if (httpStatus === 429) {
-    return { ok: false, code: 'rate_limit', message: 'Сервис ограничил частоту запросов. Попробуйте через минуту.' };
-  }
-  if (httpStatus >= 500) {
-    return { ok: false, code: 'server', message: `Сервис временно недоступен (HTTP ${httpStatus}).` };
-  }
+export function interpretY2MateResponse(data, stage) {
   if (!data || typeof data !== 'object') {
-    return { ok: false, code: 'bad_response', message: 'Сервис вернул не JSON. Проверьте адрес в настройках.' };
+    return { ok: false, code: 'bad_response', message: 'Y2Mate вернул неожиданный ответ. Попробуйте позже.' };
+  }
+  if (Number(data.error) > 0) {
+    const code = Number(data.error);
+    return { ok: false, code: `y2mate_${code}`, message: describeY2MateError(code) };
   }
 
-  if (data.status === 'tunnel' || data.status === 'redirect') {
-    if (typeof data.url !== 'string' || !/^https?:\/\//i.test(data.url)) {
-      return { ok: false, code: 'bad_response', message: 'Сервис вернул некорректную ссылку на файл.' };
+  if (stage === 'init') {
+    if (!isHttpUrl(data.convertURL)) {
+      return { ok: false, code: 'bad_response', message: 'Y2Mate не выдал ссылку на конвертацию. Попробуйте позже.' };
     }
-    return { ok: true, url: data.url, filename: String(data.filename || 'BeatKey.mp3') };
+    return { ok: true, convertUrl: data.convertURL };
   }
 
-  if (data.status === 'local-processing') {
+  if (stage === 'convert') {
+    if (isHttpUrl(data.redirectURL) && !isHttpUrl(data.downloadURL) && Number(data.redirect) === 1) {
+      return { ok: true, redirectUrl: data.redirectURL };
+    }
+    if (isHttpUrl(data.redirectURL) && !isHttpUrl(data.progressURL) && !isHttpUrl(data.downloadURL)) {
+      return { ok: true, redirectUrl: data.redirectURL };
+    }
+    if (!isHttpUrl(data.progressURL) || !isHttpUrl(data.downloadURL)) {
+      return { ok: false, code: 'bad_response', message: 'Y2Mate не смог подготовить файл. Попробуйте ещё раз.' };
+    }
     return {
-      ok: false,
-      code: 'local_processing',
-      message: 'Этот сервер требует локальной обработки файла — укажите другой инстанс или локальный MP3-сервис.',
+      ok: true,
+      progressUrl: data.progressURL,
+      downloadUrl: data.downloadURL,
+      title: typeof data.title === 'string' ? data.title : '',
     };
   }
 
-  if (data.status === 'picker') {
-    return { ok: false, code: 'picker', message: 'Ссылка ведёт не на одно видео. Откройте конкретный ролик на YouTube.' };
+  if (stage === 'progress') {
+    const progress = Number(data.progress);
+    if (!Number.isFinite(progress) || progress < 0) {
+      return { ok: false, code: 'bad_response', message: 'Y2Mate вернул непонятный статус конвертации.' };
+    }
+    return { ok: true, progress, title: typeof data.title === 'string' ? data.title : '' };
   }
 
-  if (data.status === 'error') {
-    const code = String(data.error?.code || 'error');
-    return { ok: false, code, message: describeServiceError(code) };
-  }
-
-  return { ok: false, code: 'bad_response', message: 'Неожиданный ответ сервиса.' };
+  return { ok: false, code: 'bad_stage', message: 'Внутренняя ошибка MP3-загрузки.' };
 }
 
-export function describeServiceError(code) {
-  const raw = String(code || '');
-  const lower = raw.toLowerCase();
-  if (lower.includes('rate_limit') || lower.includes('rate limit')) {
-    return 'Сервис ограничил частоту запросов. Попробуйте через минуту.';
-  }
-  if (lower.includes('auth') || lower.includes('captcha') || lower.includes('turnstile')) {
-    return 'Сервис требует авторизацию или проверку капчей. Укажите другой инстанс в настройках.';
-  }
-  if (lower.includes('unsupported') && lower.includes('service')) {
-    return 'Этот инстанс не поддерживает YouTube — укажите другой сервер.';
-  }
-  if (lower.includes('link') || lower.includes('unsupported')) {
-    return 'Сервис не смог обработать эту ссылку. Проверьте, что видео доступно без входа в аккаунт.';
-  }
-  if (lower.includes('content') && lower.includes('unavailable')) {
-    return 'Видео недоступно: сервис не смог получить его (возрастное ограничение, регион или удалённый ролик).';
-  }
-  if (lower.includes('empty') || lower.includes('no_media')) {
-    return 'Сервис не нашёл аудио в этом видео.';
-  }
-  if (lower.includes('duration') || lower.includes('limit')) {
-    return 'Видео длиннее лимита, установленного сервисом.';
-  }
-  return `Сервис не смог скачать MP3${raw ? ` (${raw})` : ''}.`;
+export function describeY2MateError(code) {
+  const n = Number(code);
+  if (n === 403) return 'Y2Mate отклонил запрос (403). Попробуйте ещё раз или откройте Y2Mate вручную.';
+  if (n === 429) return 'Y2Mate ограничил частоту запросов. Попробуйте через минуту.';
+  if (n === 502 || n === 503) return 'Y2Mate временно недоступен. Попробуйте позже.';
+  return `Y2Mate не смог обработать это видео (код ${n}). Попробуйте ещё раз или откройте Y2Mate вручную.`;
 }
 
-/** Human-readable message for a network failure while contacting the service. */
+export function describeHttpError(status) {
+  const code = Number(status);
+  if (code === 403) return 'Y2Mate отклонил запрос (403). Попробуйте ещё раз или откройте Y2Mate вручную.';
+  if (code === 429) return 'Y2Mate ограничил частоту запросов. Попробуйте через минуту.';
+  if (code >= 500) return 'Y2Mate временно недоступен. Попробуйте позже.';
+  return `Y2Mate ответил ошибкой (HTTP ${code}). Попробуйте ещё раз.`;
+}
+
 export function describeNetworkError(error) {
   const name = String(error?.name || '');
-  if (name === 'AbortError') return 'Сервис не ответил вовремя. Попробуйте ещё раз.';
-  return 'Не удалось связаться с MP3-сервисом. Проверьте адрес в настройках и что сервис запущен.';
+  if (name === 'AbortError') return 'Y2Mate не ответил вовремя. Попробуйте ещё раз.';
+  return 'Не удалось связаться с Y2Mate. Проверьте подключение к интернету и попробуйте ещё раз.';
 }
 
-/** Builds the filename for a download, adding a unique suffix on repeat clicks. */
-export function withCollisionSuffix(filename, attempt) {
-  if (!attempt) return filename;
-  return sanitizeFilename(filename.replace(/\.mp3$/i, ` (${attempt}).mp3`));
+/** Friendly progress captions for Y2Mate progress values 0..3. */
+export function progressMessage(progress) {
+  const p = Number(progress);
+  if (p <= 0) return 'Y2Mate проверяет видео…';
+  if (p === 1) return 'Y2Mate извлекает аудио…';
+  if (p === 2) return 'Y2Mate конвертирует в MP3…';
+  return 'Y2Mate готовит файл к скачиванию…';
 }

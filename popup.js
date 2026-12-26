@@ -8,14 +8,7 @@
  */
 
 import { DIATONIC_MAJOR, DIATONIC_MINOR, NOTE_NAMES } from './key-detector.js';
-import {
-  MP3_CONFIG_KEY,
-  DEFAULT_MP3_CONFIG,
-  normalizeEndpoint,
-  originPatternFor,
-  isLocalEndpoint,
-  normalizeYouTubeUrl,
-} from './mp3-service.js';
+import { normalizeYouTubeUrl, extractYouTubeId, y2mateTabUrl } from './mp3-service.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -65,9 +58,7 @@ const els = {
   mp3BtnLabel: $('mp3BtnLabel'),
   mp3SettingsBtn: $('mp3SettingsBtn'),
   mp3Settings: $('mp3Settings'),
-  mp3Endpoint: $('mp3Endpoint'),
-  mp3Bitrate: $('mp3Bitrate'),
-  mp3SaveBtn: $('mp3SaveBtn'),
+  mp3OpenSiteBtn: $('mp3OpenSiteBtn'),
   mp3SettingsHint: $('mp3SettingsHint'),
   mp3Toast: $('mp3Toast'),
   mp3ToastText: $('mp3ToastText'),
@@ -158,7 +149,6 @@ let timerStart = null;
 let pseudoStartedAt = Date.now();
 let tickTimer = null;
 let mp3State = { status: 'idle' };
-let mp3Config = { ...DEFAULT_MP3_CONFIG };
 let mp3HintTimer = null;
 
 function send(message) {
@@ -679,20 +669,6 @@ async function copyToClipboard(text) {
   }
 }
 
-async function loadMp3ConfigFromStorage() {
-  try {
-    const stored = await chrome.storage.local.get(MP3_CONFIG_KEY);
-    mp3Config = { ...DEFAULT_MP3_CONFIG, ...(stored?.[MP3_CONFIG_KEY] || {}) };
-  } catch {
-    mp3Config = { ...DEFAULT_MP3_CONFIG };
-  }
-  els.mp3Endpoint.value = mp3Config.endpoint || '';
-  const bitrate = String(mp3Config.bitrate || DEFAULT_MP3_CONFIG.bitrate);
-  if (Array.from(els.mp3Bitrate.options).some((option) => option.value === bitrate)) {
-    els.mp3Bitrate.value = bitrate;
-  }
-}
-
 function showMp3SettingsHint(text, tone = 'ok') {
   els.mp3SettingsHint.hidden = false;
   els.mp3SettingsHint.dataset.tone = tone;
@@ -869,29 +845,23 @@ els.mp3SettingsBtn.addEventListener('click', () => {
   els.mp3Settings.hidden = !willOpen;
   els.mp3SettingsBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
   if (willOpen) {
-    els.mp3Endpoint.focus();
-    els.mp3Endpoint.select();
     els.mp3Settings.scrollIntoView({ block: 'nearest' });
   }
 });
 
-els.mp3SaveBtn.addEventListener('click', async () => {
-  const endpoint = normalizeEndpoint(els.mp3Endpoint.value);
-  if (!endpoint) {
-    showMp3SettingsHint('Укажите корректный http(s)-адрес сервиса', 'error');
+els.mp3OpenSiteBtn.addEventListener('click', async () => {
+  const st = !inactive && state && state.tabId === tabId ? state : null;
+  const videoId = extractYouTubeId(st?.page?.url || localTab?.url || '');
+  if (!videoId) {
+    showMp3SettingsHint('Откройте видео на YouTube и нажмите ещё раз', 'error');
     return;
   }
-  const bitrate = els.mp3Bitrate.value || DEFAULT_MP3_CONFIG.bitrate;
-  mp3Config = { endpoint, bitrate };
   try {
-    await chrome.storage.local.set({ [MP3_CONFIG_KEY]: mp3Config });
+    await chrome.tabs.create({ url: y2mateTabUrl(videoId) });
+    showMp3SettingsHint('Открыл Y2Mate в новой вкладке', 'ok');
   } catch {
-    showMp3SettingsHint('Не удалось сохранить настройки', 'error');
-    return;
+    showMp3SettingsHint('Не удалось открыть новую вкладку', 'error');
   }
-  els.mp3Endpoint.value = endpoint;
-  showMp3SettingsHint('Сохранено', 'ok');
-  if (mp3State.status === 'error' || mp3State.status === 'done') setLocalMp3({ status: 'idle' });
 });
 
 els.mp3Btn.addEventListener('click', async () => {
@@ -910,40 +880,12 @@ els.mp3Btn.addEventListener('click', async () => {
     return;
   }
 
-  const endpoint = normalizeEndpoint(mp3Config.endpoint || els.mp3Endpoint.value);
-  if (!endpoint) {
-    const copiedNoEndpoint = await copyToClipboard(url);
-    setLocalMp3({
-      status: 'error',
-      message: copiedNoEndpoint
-        ? 'Ссылка скопирована, но не указан адрес MP3-сервиса. Откройте настройки (шестерёнка) и укажите сервер.'
-        : 'Не указан адрес MP3-сервиса. Откройте настройки (шестерёнка) и укажите сервер.',
-    });
-    return;
-  }
-
-  // Remote services need a runtime host permission (must be requested from a
-  // user gesture, i.e. right here in the click handler).
-  if (!isLocalEndpoint(endpoint) && chrome.permissions) {
-    try {
-      const granted = await chrome.permissions.request({ origins: [originPatternFor(endpoint)] });
-      if (!granted) {
-        setLocalMp3({
-          status: 'error',
-          message: 'Без разрешения на доступ к домену сервиса скачивание невозможно.',
-        });
-        return;
-      }
-    } catch {
-      // Fall through: the service worker will report a clear permission error.
-    }
-  }
-
-  // 1. Copy the video link to the clipboard, 2. hand it to the service.
+  // 1. Copy the video link to the clipboard, 2. hand it to Y2Mate via the
+  // service worker (it converts the video and starts the MP3 download).
   const copied = await copyToClipboard(url);
   mp3State = {
     status: 'requesting',
-    message: copied ? 'Ссылка скопирована. Отправляю её в сервис…' : 'Отправляю ссылку в сервис…',
+    message: copied ? 'Ссылка скопирована. Отправляю её в Y2Mate…' : 'Отправляю ссылку в Y2Mate…',
   };
   renderMp3();
 
@@ -991,7 +933,6 @@ async function loadLastVerified() {
 
 async function init() {
   await loadLastVerified();
-  await loadMp3ConfigFromStorage();
   render();
   tickTimer = setInterval(updateTimerDisplay, 250);
 

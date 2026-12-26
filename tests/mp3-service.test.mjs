@@ -2,20 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  DEFAULT_MP3_CONFIG,
-  MP3_CONFIG_KEY,
-  normalizeEndpoint,
-  originPatternFor,
-  isLocalEndpoint,
+  Y2MATE_HOME,
+  Y2MATE_INIT,
   normalizeYouTubeUrl,
   isYouTubeUrl,
-  buildAudioRequest,
+  extractYouTubeId,
+  y2mateTabUrl,
+  y2mateTabUrlForVideo,
   sanitizeFilename,
   buildMp3Filename,
-  interpretServiceResponse,
-  describeServiceError,
+  parseY2MateToken,
+  buildY2MateInitUrl,
+  buildY2MateConvertUrl,
+  buildY2MateProgressUrl,
+  buildY2MateFinalUrl,
+  interpretY2MateResponse,
+  describeY2MateError,
+  describeHttpError,
   describeNetworkError,
-  withCollisionSuffix,
+  progressMessage,
 } from '../mp3-service.js';
 
 test('YouTube URL normalisation accepts watch, shorts, live, youtu.be and music links', () => {
@@ -33,7 +38,10 @@ test('YouTube URL normalisation accepts watch, shorts, live, youtu.be and music 
     `http://www.youtube.com/watch?v=${id}`,
     `  https://www.youtube.com/watch?v=${id}  `,
   ];
-  for (const input of inputs) assert.equal(normalizeYouTubeUrl(input), expected, input);
+  for (const input of inputs) {
+    assert.equal(normalizeYouTubeUrl(input), expected, input);
+    assert.equal(extractYouTubeId(input), id, input);
+  }
   assert.equal(isYouTubeUrl(`https://youtu.be/${id}`), true);
 });
 
@@ -58,45 +66,19 @@ test('YouTube URL normalisation rejects non-video and non-YouTube links', () => 
   ];
   for (const input of rejected) {
     assert.equal(normalizeYouTubeUrl(input), '', String(input));
+    assert.equal(extractYouTubeId(input), '', String(input));
     assert.equal(isYouTubeUrl(input), false, String(input));
   }
 });
 
-test('buildAudioRequest produces a cobalt-compatible body', () => {
-  assert.deepEqual(buildAudioRequest('https://youtu.be/zcwT0YkAnJk', '256'), {
-    url: 'https://www.youtube.com/watch?v=zcwT0YkAnJk',
-    downloadMode: 'audio',
-    audioFormat: 'mp3',
-    audioBitrate: '256',
-    filenameStyle: 'basic',
-  });
-  // Unknown bitrate falls back to the default.
-  assert.equal(buildAudioRequest('https://youtu.be/zcwT0YkAnJk', '999').audioBitrate, DEFAULT_MP3_CONFIG.bitrate);
-  assert.equal(buildAudioRequest('https://youtu.be/zcwT0YkAnJk').audioBitrate, '320');
-  assert.throws(() => buildAudioRequest('https://example.com/video', '320'), /Not a YouTube video URL/);
-});
-
-test('endpoint normalisation, local detection and Chrome match pattern', () => {
-  assert.equal(normalizeEndpoint('http://127.0.0.1:8787'), 'http://127.0.0.1:8787/');
-  assert.equal(normalizeEndpoint('http://127.0.0.1:8787/'), 'http://127.0.0.1:8787/');
-  assert.equal(normalizeEndpoint(' https://cobalt.example.com/api '), 'https://cobalt.example.com/api');
-  assert.equal(normalizeEndpoint('https://cobalt.example.com/api/'), 'https://cobalt.example.com/api/');
-  assert.equal(normalizeEndpoint('http://localhost:8787/#frag'), 'http://localhost:8787/');
-  assert.equal(normalizeEndpoint(''), '');
-  assert.equal(normalizeEndpoint('   '), '');
-  assert.equal(normalizeEndpoint('ftp://host/'), '');
-  assert.equal(normalizeEndpoint('javascript:alert(1)'), '');
-  assert.equal(normalizeEndpoint('not a url'), '');
-  assert.equal(normalizeEndpoint('http://'), '');
-
-  assert.equal(isLocalEndpoint('http://127.0.0.1:8787/'), true);
-  assert.equal(isLocalEndpoint('http://localhost:8787/'), true);
-  assert.equal(isLocalEndpoint('https://cobalt.example.com/'), false);
-  assert.equal(isLocalEndpoint('bad'), false);
-
-  assert.equal(originPatternFor('https://cobalt.example.com/api'), 'https://cobalt.example.com/*');
-  assert.equal(originPatternFor('http://127.0.0.1:8787/'), 'http://127.0.0.1/*');
-  assert.equal(originPatternFor('not a url'), '');
+test('y2mate manual fallback links match the bookmarklet format', () => {
+  assert.equal(y2mateTabUrl('zcwT0YkAnJk'), 'https://y2mate.gs/#zcwT0YkAnJk/mp3');
+  assert.equal(y2mateTabUrl('short'), '');
+  assert.equal(y2mateTabUrlForVideo('https://youtu.be/zcwT0YkAnJk?t=5'), 'https://y2mate.gs/#zcwT0YkAnJk/mp3');
+  assert.equal(y2mateTabUrlForVideo('https://www.youtube.com/shorts/zcwT0YkAnJk'), 'https://y2mate.gs/#zcwT0YkAnJk/mp3');
+  assert.equal(y2mateTabUrlForVideo('https://example.com/'), '');
+  assert.equal(Y2MATE_HOME, 'https://y2-mate.sc/');
+  assert.equal(Y2MATE_INIT, 'https://eta.etacloud.org/api/v1/init');
 });
 
 test('sanitizeFilename strips dangerous characters and keeps .mp3', () => {
@@ -127,55 +109,90 @@ test('buildMp3Filename combines video title and key', () => {
   assert.equal(buildMp3Filename('a/b:c', key, 'x.mp3'), 'a b c [E minor, 9A].mp3');
 });
 
-test('interpretServiceResponse handles tunnel, redirect and all error shapes', () => {
-  const ok = interpretServiceResponse({ status: 'redirect', url: 'http://127.0.0.1:8787/file/a.mp3', filename: 'a.mp3' });
-  assert.deepEqual(ok, { ok: true, url: 'http://127.0.0.1:8787/file/a.mp3', filename: 'a.mp3' });
-
-  const tunnel = interpretServiceResponse({ status: 'tunnel', url: 'https://cdn.example/a.mp3' });
-  assert.equal(tunnel.ok, true);
-  assert.equal(tunnel.filename, 'BeatKey.mp3');
-
-  const badUrl = interpretServiceResponse({ status: 'redirect', url: 'javascript:alert(1)' });
-  assert.equal(badUrl.ok, false);
-  assert.equal(badUrl.code, 'bad_response');
-
-  const local = interpretServiceResponse({ status: 'local-processing' });
-  assert.equal(local.ok, false);
-  assert.equal(local.code, 'local_processing');
-
-  const picker = interpretServiceResponse({ status: 'picker', picker: [] });
-  assert.equal(picker.ok, false);
-  assert.equal(picker.code, 'picker');
-
-  const unsupported = interpretServiceResponse({ status: 'error', error: { code: 'error.api.link.unsupported' } });
-  assert.equal(unsupported.ok, false);
-  assert.ok(/обработать эту ссылку/.test(unsupported.message));
-
-  const rate = interpretServiceResponse({ status: 'error', error: { code: 'error.api.rate_limit' } });
-  assert.ok(/частоту запросов/.test(rate.message));
-
-  const noService = interpretServiceResponse({ status: 'error', error: { code: 'error.api.service.unsupported' } });
-  assert.ok(/не поддерживает YouTube/.test(noService.message));
-
-  const auth = interpretServiceResponse({ status: 'error', error: { code: 'error.api.auth.missing' } });
-  assert.ok(/авторизацию или проверку капчей/.test(auth.message));
-
-  assert.equal(interpretServiceResponse({}, 401).code, 'auth');
-  assert.equal(interpretServiceResponse({}, 403).code, 'auth');
-  assert.equal(interpretServiceResponse({}, 429).code, 'rate_limit');
-  assert.equal(interpretServiceResponse({}, 502).code, 'server');
-  assert.equal(interpretServiceResponse(null, 200).code, 'bad_response');
-  assert.equal(interpretServiceResponse({ status: 'weird' }, 200).code, 'bad_response');
+test('parseY2MateToken reads the inline token and rejects malformed HTML', () => {
+  const html = '<html><body><script>var token={"signature":"dsDPS1eiu20fPdshWJeeBQ","expires":1798269059};</script></body></html>';
+  assert.deepEqual(parseY2MateToken(html), { signature: 'dsDPS1eiu20fPdshWJeeBQ', expires: 1798269059 });
+  assert.deepEqual(parseY2MateToken('var token = {"signature":"abc","expires":"123"};'), { signature: 'abc', expires: 123 });
+  assert.equal(parseY2MateToken('<html>no token here</html>'), null);
+  assert.equal(parseY2MateToken('var token={"signature":"","expires":1};'), null);
+  assert.equal(parseY2MateToken('var token={"signature":"abc"};'), null);
+  assert.equal(parseY2MateToken('var token={bad json};'), null);
+  assert.equal(parseY2MateToken(null), null);
 });
 
-test('error descriptions and network errors are user-friendly', () => {
-  assert.match(describeServiceError('error.api.rate_limit'), /частоту запросов/);
-  assert.match(describeServiceError('error.api.content.unavailable'), /Видео недоступно/);
-  assert.match(describeServiceError('error.api.duration.limit'), /длиннее лимита/);
-  assert.match(describeServiceError('error.api.something_new'), /error\.api\.something_new/);
+test('Y2Mate URL builders append signed parameters correctly', () => {
+  assert.equal(buildY2MateInitUrl(123), 'https://eta.etacloud.org/api/v1/init?_=123');
+  const convert = 'https://coccco.etacloud.org/api/v1/convert?sig=a%2Fb%2Bc';
+  assert.equal(
+    buildY2MateConvertUrl(convert, 'zcwT0YkAnJk', 777),
+    'https://coccco.etacloud.org/api/v1/convert?sig=a%2Fb%2Bc&v=zcwT0YkAnJk&f=mp3&_=777',
+  );
+  assert.equal(buildY2MateConvertUrl(convert, 'short', 777), '');
+  assert.equal(buildY2MateConvertUrl('', 'zcwT0YkAnJk', 777), '');
+  assert.equal(
+    buildY2MateProgressUrl('https://x.etacloud.org/api/v1/progress?sig=q', 5),
+    'https://x.etacloud.org/api/v1/progress?sig=q&_=5',
+  );
+  assert.equal(buildY2MateProgressUrl('', 5), '');
+  assert.equal(
+    buildY2MateFinalUrl('https://x.etacloud.org/api/v1/download?sig=q', 'zcwT0YkAnJk'),
+    'https://x.etacloud.org/api/v1/download?sig=q&v=zcwT0YkAnJk&f=mp3&r=y2-mate.sc',
+  );
+  assert.equal(buildY2MateFinalUrl('https://x.etacloud.org/api/v1/download', 'zcwT0YkAnJk'), 'https://x.etacloud.org/api/v1/download?v=zcwT0YkAnJk&f=mp3&r=y2-mate.sc');
+  assert.equal(buildY2MateFinalUrl('', 'zcwT0YkAnJk'), '');
+  assert.equal(buildY2MateFinalUrl('https://x/y', 'bad'), '');
+});
+
+test('interpretY2MateResponse handles init, convert redirects, progress and errors', () => {
+  const convertUrl = 'https://c.etacloud.org/api/v1/convert?sig=abc';
+  const init = interpretY2MateResponse({ convertURL: convertUrl }, 'init');
+  assert.deepEqual(init, { ok: true, convertUrl });
+
+  const hop = interpretY2MateResponse({ error: 0, redirect: 1, redirectURL: 'https://c.etacloud.org/api/v1/convert?sig=def' }, 'convert');
+  assert.deepEqual(hop, { ok: true, redirectUrl: 'https://c.etacloud.org/api/v1/convert?sig=def' });
+
+  const ready = interpretY2MateResponse(
+    { error: 0, progressURL: 'https://c.etacloud.org/api/v1/progress?sig=p', downloadURL: 'https://c.etacloud.org/api/v1/download?sig=d', title: 'Track' },
+    'convert',
+  );
+  assert.deepEqual(ready, {
+    ok: true,
+    progressUrl: 'https://c.etacloud.org/api/v1/progress?sig=p',
+    downloadUrl: 'https://c.etacloud.org/api/v1/download?sig=d',
+    title: 'Track',
+  });
+
+  assert.deepEqual(interpretY2MateResponse({ error: 0, progress: 2, title: 'Track' }, 'progress'), { ok: true, progress: 2, title: 'Track' });
+  assert.deepEqual(interpretY2MateResponse({ progress: '3' }, 'progress'), { ok: true, progress: 3, title: '' });
+
+  assert.equal(interpretY2MateResponse(null, 'init').ok, false);
+  assert.equal(interpretY2MateResponse({}, 'init').code, 'bad_response');
+  assert.equal(interpretY2MateResponse({ convertURL: 'javascript:alert(1)' }, 'init').ok, false);
+  assert.equal(interpretY2MateResponse({ progressURL: 'not-a-url', downloadURL: 'https://x/d' }, 'convert').ok, false);
+  assert.equal(interpretY2MateResponse({ progressURL: 'https://x/p' }, 'convert').ok, false);
+  assert.equal(interpretY2MateResponse({ progress: -1 }, 'progress').ok, false);
+  assert.equal(interpretY2MateResponse({ progress: 'nope' }, 'progress').ok, false);
+
+  const err = interpretY2MateResponse({ error: 215 }, 'convert');
+  assert.equal(err.ok, false);
+  assert.equal(err.code, 'y2mate_215');
+  assert.match(err.message, /код 215/);
+  assert.match(interpretY2MateResponse({ error: 429 }, 'init').message, /частоту запросов/);
+});
+
+test('error descriptions and progress messages are user-friendly', () => {
+  assert.match(describeY2MateError(403), /403/);
+  assert.match(describeY2MateError(429), /частоту запросов/);
+  assert.match(describeY2MateError(502), /временно недоступен/);
+  assert.match(describeY2MateError(999), /код 999/);
+  assert.match(describeHttpError(403), /403/);
+  assert.match(describeHttpError(429), /частоту запросов/);
+  assert.match(describeHttpError(502), /временно недоступен/);
+  assert.match(describeHttpError(404), /HTTP 404/);
   assert.match(describeNetworkError({ name: 'AbortError' }), /не ответил вовремя/);
   assert.match(describeNetworkError(new TypeError('Failed to fetch')), /Не удалось связаться/);
-  assert.equal(withCollisionSuffix('Track.mp3', 0), 'Track.mp3');
-  assert.equal(withCollisionSuffix('Track.mp3', 2), 'Track (2).mp3');
-  assert.equal(MP3_CONFIG_KEY, 'beatkey.mp3Config');
+  assert.match(progressMessage(0), /проверяет видео/);
+  assert.match(progressMessage(1), /извлекает аудио/);
+  assert.match(progressMessage(2), /конвертирует в MP3/);
+  assert.match(progressMessage(3), /готовит файл/);
 });
