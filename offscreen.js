@@ -8,6 +8,7 @@
  */
 
 import { KeyDetector } from './key-detector.js';
+import { BpmDetector } from './bpm-detector.js';
 
 let session = null;
 let captureCounter = 0;
@@ -74,12 +75,20 @@ function handleSamples(s, samples) {
   if (!s || session !== s || s.blocked) return;
   let snapshots;
   try {
+    if (s.bpmDetector) {
+      const bpmUpdate = s.bpmDetector.push(samples);
+      if (bpmUpdate) s.latestBpm = bpmUpdate;
+    }
     snapshots = s.detector.push(samples);
   } catch (error) {
     console.error('[BeatKey] detector error:', error);
     return;
   }
-  if (snapshots.length > 0) emit(s, snapshots[snapshots.length - 1]);
+  if (snapshots.length > 0) {
+    const snapshot = snapshots[snapshots.length - 1];
+    const bpm = s.latestBpm || (s.bpmDetector ? s.bpmDetector.lastResult : null);
+    emit(s, bpm ? { ...snapshot, bpm } : snapshot);
+  }
 }
 
 async function startCapture({ sessionId, streamId, blocked }) {
@@ -153,6 +162,7 @@ async function startCapture({ sessionId, streamId, blocked }) {
     silentGain.gain.value = 0;
 
     const detector = new KeyDetector({ sampleRate: ctx.sampleRate });
+    const bpmDetector = new BpmDetector({ sampleRate: ctx.sampleRate });
     const s = {
       token,
       sessionId,
@@ -163,6 +173,8 @@ async function startCapture({ sessionId, streamId, blocked }) {
       worklet,
       silentGain,
       detector,
+      bpmDetector,
+      latestBpm: null,
       blocked: Boolean(blocked),
     };
 
@@ -221,6 +233,8 @@ async function handleMessage(message) {
     case 'reset': {
       if (session && message.sessionId === session.sessionId) {
         session.detector.reset();
+        session.bpmDetector?.reset();
+        session.latestBpm = null;
         session.blocked = false;
       }
       return { ok: true };
@@ -230,7 +244,11 @@ async function handleMessage(message) {
         const blocked = Boolean(message.blocked);
         if (blocked !== session.blocked) {
           session.blocked = blocked;
-          if (blocked) session.detector.reset();
+          if (blocked) {
+            session.detector.reset();
+            session.bpmDetector?.reset();
+            session.latestBpm = null;
+          }
         }
       }
       return { ok: true };

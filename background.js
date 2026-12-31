@@ -350,6 +350,7 @@ async function persistCurrent(force = false) {
     candidates: cur.candidates,
     chroma: cur.chroma,
     tuning: cur.tuning,
+    bpm: cur.bpm || null,
     analyzedSeconds: cur.analyzedSeconds,
     usableFrames: cur.usableFrames,
   };
@@ -388,7 +389,8 @@ function isVerifiedKey(cur) {
 function lastVerifiedSignatureOf(cur) {
   if (!cur || !cur.key) return '';
   const title = cur.page?.title || '';
-  return `${cur.urlKey}|${cur.key.tonic}:${cur.key.mode}|${title}`;
+  const bpm = cur.bpm?.bpm || '';
+  return `${cur.urlKey}|${cur.key.tonic}:${cur.key.mode}|${bpm}|${title}`;
 }
 
 async function persistLastVerified(force = false) {
@@ -403,6 +405,7 @@ async function persistLastVerified(force = false) {
     candidates: cur.candidates || [],
     chroma: cur.chroma || null,
     tuning: cur.tuning || null,
+    bpm: cur.bpm || null,
     analyzedSeconds: cur.analyzedSeconds || 0,
     usableFrames: cur.usableFrames || 0,
     page: {
@@ -439,6 +442,7 @@ function publicState() {
     candidates: cur.candidates,
     chroma: cur.chroma,
     tuning: cur.tuning,
+    bpm: cur.bpm || null,
     analyzedSeconds: cur.analyzedSeconds,
     usableFrames: cur.usableFrames,
     hasSignal: cur.hasSignal,
@@ -775,6 +779,7 @@ function resetResultFields(cur) {
   cur.candidates = [];
   cur.chroma = null;
   cur.tuning = null;
+  cur.bpm = null;
   cur.hasSignal = false;
   cur.analyzedSeconds = 0;
   cur.usableFrames = 0;
@@ -867,6 +872,7 @@ async function startFlow(tabId) {
     candidates: [],
     chroma: null,
     tuning: null,
+    bpm: null,
     analyzedSeconds: 0,
     usableFrames: 0,
     hasSignal: false,
@@ -884,6 +890,7 @@ async function startFlow(tabId) {
     base.candidates = cached.candidates || [];
     base.chroma = cached.chroma || null;
     base.tuning = cached.tuning || null;
+    base.bpm = cached.bpm || null;
     base.analyzedSeconds = cached.analyzedSeconds || 0;
     base.usableFrames = cached.usableFrames || 0;
     base.stale = true;
@@ -1137,7 +1144,7 @@ async function startMp3Download(message) {
     // 5. Hand the finished MP3 link to Chrome's download manager.
     const finalUrl = buildY2MateFinalUrl(conversion.downloadUrl, videoId);
     if (!finalUrl) throw new Mp3UserError('Y2Mate не выдал ссылку на скачивание.');
-    const filename = buildMp3Filename(message.title || title || '', message.key || null, 'BeatKey.mp3');
+    const filename = buildMp3Filename(message.title || title || '', message.key || null, 'BeatKey.mp3', message.bpm);
     mp3State = {
       status: 'downloading',
       message: `Скачиваю MP3: ${filename}`,
@@ -1261,6 +1268,7 @@ chrome.runtime.onMessage.addListener((message) => {
     cur.usableFrames = snap.usableFrames || 0;
     cur.analyzedSeconds = snap.analyzedSeconds || 0;
     if (snap.tuning) cur.tuning = snap.tuning;
+    if (snap.bpm && Number.isFinite(Number(snap.bpm.bpm))) cur.bpm = snap.bpm;
 
     if (snap.key) {
       cur.key = snap.key;

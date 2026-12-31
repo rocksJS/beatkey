@@ -434,6 +434,56 @@ summary:focus-visible {
   text-overflow: ellipsis;
 }
 
+.key-bpm {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 21px;
+  margin-top: 5px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(94, 234, 212, 0.26);
+  background: rgba(94, 234, 212, 0.08);
+  color: #9eeadc;
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+}
+
+.key-bpm b {
+  color: #e6fffb;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.key-bpm:hover:not(:disabled) {
+  background: rgba(94, 234, 212, 0.16);
+  border-color: rgba(94, 234, 212, 0.45);
+}
+
+.key-bpm:disabled {
+  cursor: default;
+  opacity: 0.62;
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.035);
+  color: #8b99b0;
+}
+
+.key-bpm:disabled b {
+  color: #a9b5c9;
+}
+
+.key-bpm-mult {
+  color: #d7ff7a;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
 .key-pop {
   animation: keyPop 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
 }

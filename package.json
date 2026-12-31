@@ -5,6 +5,6 @@
   "type": "module",
   "description": "BeatKey — Chrome extension that detects the musical key of the audio playing in a tab.",
   "scripts": {
-    "test": "node --test tests/key-detector.test.mjs tests/mp3-service.test.mjs"
+    "test": "node --test tests/key-detector.test.mjs tests/mp3-service.test.mjs tests/bpm-detector.test.mjs"
   }
 }

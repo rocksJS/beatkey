@@ -29,6 +29,9 @@ const els = {
   keyMode: $('keyMode'),
   keyName: $('keyName'),
   keyRussian: $('keyRussian'),
+  keyBpm: $('keyBpm'),
+  keyBpmValue: $('keyBpmValue'),
+  keyBpmMult: $('keyBpmMult'),
   keyBadge: $('keyBadge'),
   keyCamelot: $('keyCamelot'),
   confidenceRow: $('confidenceRow'),
@@ -141,6 +144,9 @@ let inactive = false;
 let connectionError = null;
 let lastVerifiedCache = null;
 let displayedKey = null;
+let displayedBpm = null;
+let bpmMultiplier = 1;
+let lastBpmBase = null;
 let lastKeySignature = '';
 let lastFaviconUrl = null;
 let copyResetTimer = null;
@@ -485,6 +491,37 @@ function renderActive(st) {
   const startedAt = st.startedAt || Date.now();
   displayedKey = key || null;
 
+  // BPM is shown under the key: live estimate for the current track, or the
+  // saved one when the previous-result card is displayed.
+  const bpmData = liveKey ? st.bpm || null : prev ? prev.bpm || null : null;
+  if (bpmData && Number.isFinite(Number(bpmData.bpm)) && Number(bpmData.bpm) > 0) {
+    const baseBpm = Number(bpmData.bpm);
+    if (baseBpm !== lastBpmBase) {
+      lastBpmBase = baseBpm;
+      bpmMultiplier = 1;
+    }
+    const adjusted = Math.max(20, Math.min(300, Math.round(baseBpm * bpmMultiplier)));
+    displayedBpm = adjusted;
+    els.keyBpm.hidden = false;
+    els.keyBpm.disabled = false;
+    els.keyBpmValue.textContent = `≈ ${adjusted}`;
+    els.keyBpmMult.hidden = bpmMultiplier === 1;
+    els.keyBpmMult.textContent = bpmMultiplier === 2 ? '×2' : '×½';
+    els.keyBpm.title = 'Нажмите, чтобы переключить BPM ×½ / ×2';
+  } else if (liveKey) {
+    displayedBpm = null;
+    els.keyBpm.hidden = false;
+    els.keyBpm.disabled = true;
+    els.keyBpmValue.textContent = '…';
+    els.keyBpmMult.hidden = true;
+    els.keyBpm.title = 'Определяю темп…';
+  } else {
+    displayedBpm = null;
+    els.keyBpm.hidden = true;
+    els.keyBpm.disabled = true;
+    els.keyBpmMult.hidden = true;
+  }
+
   els.app.dataset.phase = st.phase || 'listening';
   els.app.classList.toggle('has-key', hasKey);
   els.status.dataset.tone = status.tone;
@@ -590,6 +627,11 @@ function renderNotice({ statusText, tone, kind, icon, title, text, retryLabel, d
   els.resultCard.classList.remove('is-stale');
   els.copyBtn.hidden = true;
   displayedKey = null;
+  displayedBpm = null;
+  lastBpmBase = null;
+  bpmMultiplier = 1;
+  els.keyBpm.hidden = true;
+  els.keyBpm.disabled = true;
 
   els.keyRow.hidden = true;
   els.confidenceRow.hidden = true;
@@ -831,6 +873,9 @@ els.retryBtn.addEventListener('click', () => {
 els.resetBtn.addEventListener('click', () => {
   if (tabId == null) return;
   els.resetBtn.disabled = true;
+  bpmMultiplier = 1;
+  lastBpmBase = null;
+  displayedBpm = null;
   send({ type: 'reset', tabId });
   if (resetUnlockTimer) clearTimeout(resetUnlockTimer);
   // If the worker is slow to answer, re-render from state a bit later.
@@ -838,6 +883,12 @@ els.resetBtn.addEventListener('click', () => {
     resetUnlockTimer = null;
     render();
   }, 700);
+});
+
+els.keyBpm.addEventListener('click', () => {
+  if (els.keyBpm.disabled) return;
+  bpmMultiplier = bpmMultiplier === 1 ? 2 : bpmMultiplier === 2 ? 0.5 : 1;
+  render();
 });
 
 els.mp3SettingsBtn.addEventListener('click', () => {
@@ -897,7 +948,7 @@ els.mp3Btn.addEventListener('click', async () => {
         camelot: displayedKey.camelot,
       }
     : null;
-  send({ type: 'mp3-download', url, title, key });
+  send({ type: 'mp3-download', url, title, key, bpm: displayedBpm || null });
 });
 
 window.addEventListener('pagehide', () => {

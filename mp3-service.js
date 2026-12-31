@@ -97,14 +97,21 @@ export function sanitizeFilename(rawName, fallback = 'BeatKey') {
   return name;
 }
 
-/** Builds "Video title [E minor, 9A].mp3" when a key is known. */
-export function buildMp3Filename(title, key, serviceFilename) {
+/**
+ * Builds "Video title [E minor, 9A, 128 BPM].mp3" when a key and/or BPM are
+ * known. Missing pieces are omitted, e.g. "Video [128 BPM].mp3".
+ */
+export function buildMp3Filename(title, key, serviceFilename, bpm) {
   const cleanTitle = String(title || '').replace(/\s*-\s*YouTube\s*$/i, '').trim();
   if (!cleanTitle) return sanitizeFilename(serviceFilename || 'BeatKey');
-  let suffix = '';
+  const parts = [];
   if (key && key.nameAscii) {
-    suffix = ` [${key.nameAscii}${key.camelot ? `, ${key.camelot}` : ''}]`;
+    parts.push(key.nameAscii);
+    if (key.camelot) parts.push(key.camelot);
   }
+  const bpmNumber = Number(bpm);
+  if (Number.isFinite(bpmNumber) && bpmNumber > 0) parts.push(`${Math.round(bpmNumber)} BPM`);
+  const suffix = parts.length ? ` [${parts.join(', ')}]` : '';
   const base = cleanTitle.replace(/\.(mp3|m4a|webm|mp4)$/i, '');
   return sanitizeFilename(`${base}${suffix}`);
 }

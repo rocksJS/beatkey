@@ -97,16 +97,20 @@ test('sanitizeFilename strips dangerous characters and keeps .mp3', () => {
   assert.ok(long.endsWith('.mp3'));
 });
 
-test('buildMp3Filename combines video title and key', () => {
+test('buildMp3Filename combines video title, key and BPM', () => {
   const key = { nameAscii: 'E minor', camelot: '9A' };
   assert.equal(
-    buildMp3Filename('Melodic Type Beat - "Flutes In C Minor" | Trap Type Beat 2024 - YouTube', key, 'abc.mp3'),
-    'Melodic Type Beat - Flutes In C Minor Trap Type Beat 2024 [E minor, 9A].mp3',
+    buildMp3Filename('Melodic Type Beat - "Flutes In C Minor" | Trap Type Beat 2024 - YouTube', key, 'abc.mp3', 128),
+    'Melodic Type Beat - Flutes In C Minor Trap Type Beat 2024 [E minor, 9A, 128 BPM].mp3',
   );
   assert.equal(buildMp3Filename('Test.mp3', key, 'x.mp3'), 'Test [E minor, 9A].mp3');
-  assert.equal(buildMp3Filename('', key, 'service-name.mp3'), 'service-name.mp3');
+  assert.equal(buildMp3Filename('Test.mp3', key, 'x.mp3', 140), 'Test [E minor, 9A, 140 BPM].mp3');
+  assert.equal(buildMp3Filename('Video', null, 'x.mp3', 90.4), 'Video [90 BPM].mp3');
+  assert.equal(buildMp3Filename('Video', null, 'x.mp3', 0), 'Video.mp3');
+  assert.equal(buildMp3Filename('Video', null, 'x.mp3', 'nope'), 'Video.mp3');
+  assert.equal(buildMp3Filename('', key, 'service-name.mp3', 128), 'service-name.mp3');
   assert.equal(buildMp3Filename('Video', null, 'x.mp3'), 'Video.mp3');
-  assert.equal(buildMp3Filename('a/b:c', key, 'x.mp3'), 'a b c [E minor, 9A].mp3');
+  assert.equal(buildMp3Filename('a/b:c', key, 'x.mp3', 128), 'a b c [E minor, 9A, 128 BPM].mp3');
 });
 
 test('parseY2MateToken reads the inline token and rejects malformed HTML', () => {
